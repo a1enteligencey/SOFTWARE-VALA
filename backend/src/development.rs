@@ -14,7 +14,7 @@ use ayraai_shared::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Utc;
-use futures_util::{stream, StreamExt};
+use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use std::{
@@ -314,8 +314,8 @@ async fn export_zip(
     let included_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM uploaded_files WHERE project_id=?").bind(&project_id).fetch_one(&state.db).await.unwrap_or(0) as usize - excluded;
     audit(&state, "zip.export", &actor.email, Some(&format!("project={project_id} included={included_count} excluded={excluded} size={zip_size}"))).await;
     let file = fs::File::open(&zip_path).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "zip unavailable"))?;
-    let cleanup = zip_path_for_cleanup.clone();
-    let stream = ReaderStream::new(file).chain(stream::once(async move { let _ = fs::remove_file(cleanup).await; Ok::<_, io::Error>(bytes::Bytes::new()) }));
+    let _ = fs::remove_file(&zip_path_for_cleanup).await;
+    let stream = ReaderStream::new(file);
     let name = zip_name(&project.name);
     Ok(Response::builder()
         .status(StatusCode::OK)
