@@ -298,13 +298,22 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
     });
     let start_voice=move||{
         if !speech_recognition_available(){notice.set("Voice input is not supported in this browser".to_owned());ayra_state.set("idle".to_owned());return;}
-        let window=web_sys::window().unwrap(); let key=if js_sys::Reflect::has(&window,&"SpeechRecognition".into()).unwrap_or(false){ "SpeechRecognition" }else{"webkitSpeechRecognition"};
+        let window=web_sys::window().unwrap();
+        if ayra_state.get()=="listening"{
+            if let Ok(recognition)=js_sys::Reflect::get(&window,&"__ayraRecognition".into()){
+                if !recognition.is_undefined(){let _=js_sys::Reflect::get(&recognition,&"stop".into()).ok().and_then(|v|v.dyn_into::<js_sys::Function>().ok()).and_then(|f|f.call0(&recognition).ok());}
+            }
+            let _=js_sys::Reflect::delete_property(&window,&"__ayraRecognition".into());
+            ayra_state.set("idle".to_owned()); ayra_action.set("Idle".to_owned()); notice.set("Voice input stopped".to_owned()); return;
+        }
+ let key=if js_sys::Reflect::has(&window,&"SpeechRecognition".into()).unwrap_or(false){ "SpeechRecognition" }else{"webkitSpeechRecognition"};
         let constructor=js_sys::Reflect::get(&window,&key.into()).unwrap(); let recognition=js_sys::Reflect::construct(constructor.dyn_ref::<js_sys::Function>().unwrap(),&js_sys::Array::new()).unwrap();
+        let _=js_sys::Reflect::set(&window,&"__ayraRecognition".into(),&recognition);
         let _=js_sys::Reflect::set(&recognition,&"lang".into(),&(if language.get()=="hi"{"hi-IN"}else{"en-US"}).into()); let _=js_sys::Reflect::set(&recognition,&"interimResults".into(),&false.into());
         let onresult=wasm_bindgen::closure::Closure::wrap(Box::new(move|event:wasm_bindgen::JsValue|{let results=js_sys::Reflect::get(&event,&"results".into()).unwrap();let first=js_sys::Reflect::get(&results,&0.into()).unwrap();let result=js_sys::Reflect::get(&first,&0.into()).unwrap();let transcript=js_sys::Reflect::get(&result,&"transcript".into()).unwrap().as_string().unwrap_or_default();task_title.set(transcript.clone());let project_id=selected_project.get();let token=csrf.get();let lang=language.get();if project_id.is_empty(){notice.set("Select or create a project first.".to_owned());ayra_state.set("confused".to_owned());return;}let body=serde_json::to_string(&AyraMessageRequest{text:task_title.get(),input_mode:"voice".to_owned(),language_hint:Some(lang)}).unwrap();ayra_state.set("thinking".to_owned());spawn_local(async move{match api::<AyraMessageResponse>("POST",&format!("/api/development/projects/{project_id}/ayra/messages"),Some(&body),Some(&token)).await{Ok((_,response))=>{task_title.set(String::new());let message=format!("Task queued: {} ({}) — agent runtime not connected (Ollama unavailable)",response.translated_text,response.task_id);notice.set(message.clone());push_event("USER",transcript);push_event("AYRA",response.reply_text.clone());push_event("SYSTEM",message);ayra_action.set("Task queued (runtime not connected)".to_owned());ayra_state.set(if voice_muted.get(){"idle".to_owned()}else{"speaking".to_owned()});if !voice_muted.get(){speak_reply(&response.reply_text,if response.reply_lang=="hi"{"hi-IN"}else{"en-US"});}let _=web_sys::window().unwrap().set_timeout_with_callback_and_timeout_and_arguments_0(&wasm_bindgen::closure::Closure::once_into_js(move||ayra_state.set("idle".to_owned())).unchecked_into(),1600);},Err(message)=>{notice.set(message.clone());push_event("SYSTEM",message);ayra_state.set("confused".to_owned());}}});}) as Box<dyn FnMut(_)>);
         let _=js_sys::Reflect::set(&recognition,&"onresult".into(),onresult.as_ref());onresult.forget();
         let onerror=wasm_bindgen::closure::Closure::wrap(Box::new(move|_: wasm_bindgen::JsValue|{notice.set("Voice recognition stopped with an error".to_owned());ayra_state.set("idle".to_owned());}) as Box<dyn FnMut(_)>);let _=js_sys::Reflect::set(&recognition,&"onerror".into(),onerror.as_ref());onerror.forget();
-        let onend=wasm_bindgen::closure::Closure::wrap(Box::new(move||ayra_state.set("idle".to_owned())) as Box<dyn FnMut()>);let _=js_sys::Reflect::set(&recognition,&"onend".into(),onend.as_ref());onend.forget();
+        let onend=wasm_bindgen::closure::Closure::wrap(Box::new(move||{let _=js_sys::Reflect::delete_property(&window,&"__ayraRecognition".into());ayra_action.set("Idle".to_owned());ayra_state.set("idle".to_owned());}) as Box<dyn FnMut()>);let _=js_sys::Reflect::set(&recognition,&"onend".into(),onend.as_ref());onend.forget();
         ayra_state.set("listening".to_owned());ayra_action.set("Listening".to_owned());let _=js_sys::Reflect::get(&recognition,&"start".into()).unwrap().dyn_into::<js_sys::Function>().unwrap().call0(&recognition);
     };
 
