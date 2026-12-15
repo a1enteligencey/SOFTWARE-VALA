@@ -31,7 +31,7 @@ fn route()->String{web_sys::window().and_then(|w|w.location().pathname().ok()).u
  view!{<aside class="sidebar"><Brand/><nav>{items.into_iter().map(|(label,path,icon)|{let active=current==path|| (path=="/"&&current=="/");view!{<a class=if active{"nav-item active"}else{"nav-item"} href=path><span class="nav-icon">{icon}</span><span>{label}</span>{if path!="/"&&matches!(path,"/development"|"/factory"|"/marketplace"|"/leads"|"/support"|"/settings"){view!{<small>"Phase 2"</small>}.into_any()}else{().into_any()}}</a>}}).collect_view()}</nav><div class="sidebar-foot"><span class="status-dot success"></span><span>"Secure session"</span></div></aside>}
 }
 
-#[component] fn Topbar(role: String)->impl IntoView{view!{<header class="topbar"><div><span class="eyebrow">"CONTROL CENTER"</span><h1>{move||match route().as_str(){"/boss"=>"Boss Approval", "/ceo"=>"AYRA AI CEO Control", "/super-admin/tenants"=>"Tenants & Roles", _=>"Super Admin Overview"}}</h1></div><div class="topbar-actions"><span class="health-chip"><span class="status-dot success"></span>"healthy"</span><span class="role-badge">{role.replace("_", " ").to_uppercase()}</span></div></header>}}
+#[component] fn Topbar(role: String)->impl IntoView{view!{<header class="topbar"><div><span class="eyebrow">"CONTROL CENTER"</span><h1>{move||match route().as_str(){"/boss"=>"Boss Approval", "/ceo"=>"AYRA AI CEO Control", "/super-admin/tenants"=>"Tenants & Roles", "/development"=>"Development #3", _=>"Super Admin Overview"}}</h1></div><div class="topbar-actions"><span class="health-chip"><span class="status-dot success"></span>"healthy"</span><span class="role-badge">{role.replace("_", " ").to_uppercase()}</span></div></header>}}
 
 #[component] fn EmptyState(title:&'static str)->impl IntoView{view!{<div class="empty-state"><strong>{title}</strong><p>"No records yet. This state is real and not sample data."</p></div>}}
 
@@ -191,9 +191,75 @@ fn StatusCard(title: &'static str, entry: impl Fn() -> Option<CeoRegistryEntry> 
 
 #[component] fn TenantsPage(csrf:RwSignal<String>)->impl IntoView{let tenants=RwSignal::new(Vec::<TenantEntry>::new());let users=RwSignal::new(Vec::<UserEntry>::new());let error=RwSignal::new(String::new());let name=RwSignal::new(String::new());let owner=RwSignal::new(String::new());let kind=RwSignal::new("reseller".to_owned());let email=RwSignal::new(String::new());let password=RwSignal::new(String::new());let role=RwSignal::new("reseller".to_owned());let tenant_id=RwSignal::new(String::new());let load=move||{spawn_local(async move{if let Ok((_,v))=api::<Vec<TenantEntry>>("GET","/api/super-admin/tenants",None,None).await{tenants.set(v)}if let Ok((_,v))=api::<Vec<UserEntry>>("GET","/api/super-admin/users",None,None).await{users.set(v)}})};load();let create_tenant=move|ev:leptos::ev::SubmitEvent|{ev.prevent_default();let body=serde_json::to_string(&CreateTenantRequest{name:name.get(),tenant_type:kind.get(),owner_email:owner.get()}).unwrap();let token=csrf.get();spawn_local(async move{match api::<serde_json::Value>("POST","/api/super-admin/tenants",Some(&body),Some(&token)).await{Ok(_)=>{name.set(String::new());owner.set(String::new());load();},Err(m)=>error.set(m)}})};let create_user=move|ev:leptos::ev::SubmitEvent|{ev.prevent_default();let body=serde_json::to_string(&CreateUserRequest{email:email.get(),password:password.get(),role:role.get(),tenant_id:if tenant_id.get().is_empty(){None}else{Some(tenant_id.get())}}).unwrap();let token=csrf.get();spawn_local(async move{match api::<serde_json::Value>("POST","/api/super-admin/users",Some(&body),Some(&token)).await{Ok(_)=>{email.set(String::new());password.set(String::new());load();},Err(m)=>error.set(m)}})};view!{<div class="page"><div class="page-heading"><div><span class="eyebrow">"FOUNDATION"</span><h2>"Tenants & Roles"</h2><p>"Create real tenant and role records; passwords are hashed."</p></div></div><div class="content-grid"><article class="panel-card"><h3>"Create tenant"</h3><form class="stack-form" on:submit=create_tenant><label><span>"Tenant name"</span><input prop:value=move||name.get() on:input=move|ev|name.set(event_target_value(&ev)) required/></label><label><span>"Owner email"</span><input type="email" prop:value=move||owner.get() on:input=move|ev|owner.set(event_target_value(&ev)) required/></label><label><span>"Type"</span><select prop:value=move||kind.get() on:change=move|ev|kind.set(event_target_value(&ev))><option value="reseller">"Reseller"</option><option value="franchise">"Franchise"</option><option value="client">"Client"</option></select></label><button class="primary-button">"Create tenant"</button></form></article><article class="panel-card"><h3>"Create user"</h3><form class="stack-form" on:submit=create_user><label><span>"Email"</span><input type="email" prop:value=move||email.get() on:input=move|ev|email.set(event_target_value(&ev)) required/></label><label><span>"Password"</span><input type="password" prop:value=move||password.get() on:input=move|ev|password.set(event_target_value(&ev)) required/></label><label><span>"Role"</span><select prop:value=move||role.get() on:change=move|ev|role.set(event_target_value(&ev))><option value="reseller">"Reseller"</option><option value="franchise">"Franchise"</option><option value="client">"Client"</option><option value="boss">"Boss"</option></select></label><label><span>"Tenant ID (optional)"</span><input prop:value=move||tenant_id.get() on:input=move|ev|tenant_id.set(event_target_value(&ev))/></label><button class="primary-button">"Create user"</button></form></article></div><p class="dashboard-error">{move||error.get()}</p><div class="content-grid"><article class="panel-card"><h3>"Tenants"</h3>{move||if tenants.get().is_empty(){view!{<EmptyState title="No tenants"/>}.into_any()}else{tenants.get().into_iter().map(|t|view!{<div class="record-row"><strong>{t.name}</strong><span>{t.tenant_type}</span><small>{t.owner_email}</small></div>}).collect_view().into_any()}}</article><article class="panel-card"><h3>"Users"</h3>{move||if users.get().is_empty(){view!{<EmptyState title="No users"/>}.into_any()}else{users.get().into_iter().map(|u|view!{<div class="record-row"><strong>{u.email}</strong><span>{u.role}</span><small>{u.status}</small></div>}).collect_view().into_any()}}</article></div></div>}}
 
+#[component]
+fn DevelopmentPage() -> impl IntoView {
+    let browser_open = RwSignal::new(false);
+    let explorer_open = RwSignal::new(false);
+    let notice = RwSignal::new(String::new());
+    let groups = [
+        ("Factory", &["Pipeline", "Templates", "Runs"]),
+        ("Browser AI", &["Sessions", "Automation", "Browser health"]),
+        ("Code & Files", &["Explorer", "Editor", "Uploads"]),
+        ("Git", &["Status", "Branches", "History"]),
+        ("Build & Security", &["Build", "Tests", "Security"]),
+        ("Deploy & Monitor", &["Deploy", "Logs", "Metrics"]),
+        ("Memory/Skills", &["Memory", "Skills", "Context"]),
+        ("Integrations", &["GitHub", "Cloudflare", "Keys"]),
+        ("Settings", &["Workspace", "Security", "Preferences"]),
+    ];
+
+    let show_notice = move |message: &'static str| notice.set(message.to_owned());
+
+    view! {
+        <div class="development-workspace">
+            <aside class="development-sidebar" aria-label="Development navigation">
+                <div class="development-brand"><span class="brand-mark">"DV"</span><div><strong>"SOFTWARE VALA"</strong><span>"Development #3"</span></div></div>
+                <nav class="dev-groups">
+                    {groups.into_iter().map(|(title, items)| view! {
+                        <details class="dev-group"><summary><span>{title}</span><span class="chevron">"⌄"</span></summary><div class="dev-group-items">{items.iter().map(|item| view! { <button type="button" on:click=move |_| show_notice("Not implemented yet (next step)")>{*item}</button> }).collect_view()}</div></details>
+                    }).collect_view()}
+                </nav>
+                <div class="dev-sidebar-footer"><a href="/">"← Control Center"</a><span><i class="status-dot success"></i>"Session active"</span></div>
+            </aside>
+
+            <main class="development-center" aria-label="Development workspace">
+                <div class="search-strip" aria-label="AYRA search display">
+                    <span>"Ask AYRA or enter a website URL..."</span>
+                    <button type="button" class="icon-button grid-button" title="Browser sessions" aria-label="Open browser sessions" on:click=move |_| browser_open.update(|v| *v = !*v)>"⌗"</button>
+                    <Show when=move || browser_open.get() fallback=|| ()><div class="browser-popover" role="dialog" aria-label="Browser sessions"><strong>"Browser sessions (0)"</strong><p>"No active browser session."</p><button type="button" on:click=move |_| browser_open.set(false)>"Close"</button></div></Show>
+                </div>
+                <div class="status-strip" role="status"><span class="status-dot success"></span><span>"AYRA action: Idle"</span><small>"No active runtime task"</small></div>
+                <section class="browser-grid" aria-label="Browser slots">
+                    {(1..=5).map(|index| view! { <article class="browser-slot"><span>{format!("Browser {index}")}</span><small>"Empty"</small></article> }).collect_view()}
+                </section>
+                <div class="browser-empty"><strong>"No active browser session."</strong><p>"AYRA's live browser pages will appear here when connected."</p></div>
+                <button type="button" class="secondary-button explorer-toggle" on:click=move |_| explorer_open.update(|v| *v = !*v)>"Open repository explorer"</button>
+                <Show when=move || explorer_open.get() fallback=|| ()><section class="explorer-panel"><span class="eyebrow">"REPOSITORY EXPLORER"</span><p>"Repository explorer is not implemented yet."</p></section></Show>
+                <p class="dev-notice" role="status">{move || notice.get()}</p>
+            </main>
+
+            <aside class="ayra-panel" aria-label="AYRA panel">
+                <div class="ayra-header"><div class="ayra-avatar"><span>"AYRA"</span><i class="status-dot success"></i></div><div><strong>"AYRA"</strong><small>"Idle"</small></div></div>
+                <div class="ayra-icon-row" aria-label="AYRA tools">
+                    <button type="button" class="icon-button" title="AYRA status" aria-label="AYRA status" on:click=move |_| show_notice("Not configured yet")>"●"</button>
+                    <button type="button" class="icon-button" title="Key" aria-label="Key" on:click=move |_| show_notice("Not implemented yet (next step)")>"K"</button>
+                    <button type="button" class="icon-button" title="Task" aria-label="Task" on:click=move |_| show_notice("Not implemented yet (next step)")>"T"</button>
+                    <button type="button" class="icon-button" title="Voice" aria-label="Voice" on:click=move |_| show_notice("Not implemented yet (next step)")>"V"</button>
+                    <button type="button" class="icon-button" title="Settings" aria-label="Settings" on:click=move |_| show_notice("Not implemented yet (next step)")>"⚙"</button>
+                </div>
+                <section class="agent-output"><div class="agent-output-heading"><span>"AGENT OUTPUT"</span><small>"Idle"</small></div><p>"No agent output yet."</p></section>
+                <div class="composer">
+                    <div class="composer-tools"><button type="button" class="icon-button" title="Microphone" aria-label="Microphone" on:click=move |_| show_notice("Not implemented yet (next step)")>"M"</button><button type="button" class="icon-button" title="Zip export" aria-label="Zip export" on:click=move |_| show_notice("Not implemented yet (next step)")>"ZIP"</button><select aria-label="Project selector" on:change=move |_| show_notice("Not implemented yet (next step)")><option>"No project yet — file/project APIs next step"</option></select></div>
+                    <div class="composer-row"><button type="button" class="attach-button" title="Attach file" aria-label="Attach file" on:click=move |_| show_notice("Not implemented yet (next step)")>"+"</button><div class="composer-input" aria-label="Message AYRA">"Message AYRA..."</div><button type="button" class="send-button" title="Send message" aria-label="Send message" on:click=move |_| show_notice("Not implemented yet (next step)")>"Send"</button></div>
+                </div>
+            </aside>
+        </div>
+    }
+}
+
 #[component] fn Placeholder(path:String)->impl IntoView{let label=match path.as_str(){"/development"=>"Development #3", "/factory"=>"Factory", "/marketplace"=>"Marketplace", "/reseller"=>"Reseller", "/franchise"=>"Franchise", "/client"=>"Client", "/leads"=>"Leads", "/support"=>"Support", "/settings"=>"Settings", _=>"Module"};view!{<div class="page"><div class="placeholder"><span class="eyebrow">"HONEST PLACEHOLDER"</span><h2>{label}</h2><p>"This module is not implemented yet. No sample data or fake status is shown."</p></div></div>}}
 
-#[component] fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{let path=route();let role=actor.role.clone();let allowed=role=="super_admin" || (role=="boss" && path=="/boss");if !allowed { return view!{<main class="auth-page"><section class="auth-card"><span class="eyebrow">"403 FORBIDDEN"</span><h1>"Access denied"</h1><p>"Your role does not have access to this route."</p></section></main>}.into_any(); } view!{<div class="app-shell"><Sidebar role=role.clone()/><section class="workspace"><Topbar role=role/><main class="dashboard-content">{match path.as_str(){"/"=>view!{<Overview/>}.into_any(),"/boss"=>view!{<BossPage csrf/>}.into_any(),"/ceo"=>view!{<CeoPage csrf/>}.into_any(),"/super-admin/tenants"=>view!{<TenantsPage csrf/>}.into_any(),_=>view!{<Placeholder path=path/>}.into_any()}}</main></section></div>}.into_any()}
+#[component] fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{let path=route();let role=actor.role.clone();let allowed=role=="super_admin" || (role=="boss" && path=="/boss");if !allowed { return view!{<main class="auth-page"><section class="auth-card"><span class="eyebrow">"403 FORBIDDEN"</span><h1>"Access denied"</h1><p>"Your role does not have access to this route."</p></section></main>}.into_any(); } view!{<div class="app-shell"><Sidebar role=role.clone()/><section class="workspace"><Topbar role=role/><main class="dashboard-content">{match path.as_str(){"/"=>view!{<Overview/>}.into_any(),"/boss"=>view!{<BossPage csrf/>}.into_any(),"/ceo"=>view!{<CeoPage csrf/>}.into_any(),"/super-admin/tenants"=>view!{<TenantsPage csrf/>}.into_any(),"/development"=>view!{<DevelopmentPage/>}.into_any(),_=>view!{<Placeholder path=path/>}.into_any()}}</main></section></div>}.into_any()}
 
 #[component]
 pub fn App() -> impl IntoView {
