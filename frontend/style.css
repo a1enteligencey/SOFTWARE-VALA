@@ -217,8 +217,8 @@ th { color:var(--muted); font-size:10px; letter-spacing:.08em; text-transform:up
 .shared-ayra-panel { border-left:1px solid var(--border); background:var(--sidebar); }
 .shared-ayra-top,.ayra-panel-top { min-height:0; padding:14px; border-bottom:1px solid rgba(255,255,255,.06); overflow:hidden; }
 .shared-ayra-identity { display:flex; align-items:center; gap:10px; }
-.shared-ayra-portrait,.shared-ceo-portrait { width:100%; height:calc(40% - 54px); max-height:220px; display:block; margin:8px 0; border:1px solid rgba(34,211,238,.22); border-radius:12px; object-fit:cover; object-position:center 22%; background:var(--base); }
-.shared-ceo-portrait { object-position:center 30%; }
+.shared-ayra-portrait,.shared-ceo-portrait,.ayra-avatar-video { width:100%; height:calc(40% - 54px); max-height:220px; display:block; margin:8px 0; border:1px solid rgba(34,211,238,.22); border-radius:12px; object-fit:cover; object-position:center 22%; background:var(--base); }
+
 .shared-ayra-icons { display:flex; gap:7px; }
 .shared-ayra-output,.ayra-panel-output { min-height:0; display:flex; flex-direction:column; padding:14px; border-bottom:1px solid rgba(255,255,255,.06); overflow:auto; }
 .shared-ayra-command,.ayra-panel-command { min-height:0; display:grid; gap:8px; align-content:start; padding:12px 14px; overflow:hidden; }
@@ -231,7 +231,9 @@ th { color:var(--muted); font-size:10px; letter-spacing:.08em; text-transform:up
 .ayra-panel-top { min-height:0; overflow:hidden; padding:14px; border-bottom:1px solid rgba(255,255,255,.06); }
 .ayra-panel-output { min-height:0; overflow:auto; }
 .ayra-panel-command { min-height:0; padding:12px 14px; overflow:hidden; }
-.ayra-panel-top .ayra-portrait { height:calc(100% - 96px); max-height:220px; }
+.ayra-panel-top .ayra-portrait,.ayra-panel-top .ayra-avatar-video { height:calc(100% - 96px); max-height:220px; object-fit:cover; object-position:center 28%; border-radius:12px; background:var(--base); }
+.ayra-avatar-video { display:block; margin:8px 0; border:1px solid rgba(34,211,238,.22); background:var(--base); object-fit:cover; object-position:center 28%; transition:opacity .18s ease,filter .18s ease,transform .18s ease; }
+.shared-ayra-video { height:calc(40% - 54px) !important; }
 .shared-ayra-panel { display:grid; grid-template-rows:40fr 40fr 20fr; height:calc(100vh - 72px); }
 .shared-ayra-top { min-height:0; padding:14px; overflow:hidden; border-bottom:1px solid rgba(255,255,255,.06); }
 .shared-ayra-output { min-height:0; padding:14px; overflow:auto; border-bottom:1px solid rgba(255,255,255,.06); }

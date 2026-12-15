@@ -11,5 +11,23 @@
   <link data-trunk rel="copy-file" href="ayra-portrait.jpg">
   <link data-trunk rel="rust" data-wasm-opt="0" href="Cargo.toml">
 </head>
-<body></body>
+<body><script>
+(function(){
+  function syncAyraVideos(){
+    var reduce=window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var hidden=document.hidden;
+    document.querySelectorAll('video.ayra-avatar-video').forEach(function(v){
+      if(reduce || hidden){v.pause();}else if(v.paused){var p=v.play();if(p&&p.catch)p.catch(function(){});}
+    });
+  }
+  document.addEventListener('visibilitychange',syncAyraVideos);
+  window.matchMedia('(prefers-reduced-motion: reduce)').addEventListener && window.matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change',syncAyraVideos);
+  if('IntersectionObserver' in window){
+    var observer=new IntersectionObserver(function(entries){entries.forEach(function(entry){var v=entry.target;if(entry.isIntersecting){syncAyraVideos();}else{v.pause();}});},{threshold:.25});
+    function attach(){document.querySelectorAll('video.ayra-avatar-video').forEach(function(v){if(!v.__ayraObserved){observer.observe(v);v.__ayraObserved=true;}});}
+    document.addEventListener('DOMContentLoaded',function(){attach();syncAyraVideos();});
+    new MutationObserver(attach).observe(document.documentElement,{childList:true,subtree:true});
+  }else{document.addEventListener('DOMContentLoaded',syncAyraVideos);}
+})();
+</script></body>
 </html>
