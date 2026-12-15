@@ -61,5 +61,19 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     add_column_if_missing(db, "boss_approvals", "payload_json", "TEXT NOT NULL DEFAULT '{}'").await?;
     add_column_if_missing(db, "boss_approvals", "decision_reason", "TEXT").await?;
     add_column_if_missing(db, "sessions", "actor_kind", "TEXT NOT NULL DEFAULT 'super_admin'").await?;
+    let session_foreign_keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_list('sessions')")
+        .fetch_one(db).await?;
+    if session_foreign_keys > 0 {
+        sqlx::query(r#"CREATE TABLE sessions_phase2 (
+            id TEXT PRIMARY KEY, admin_id TEXT NOT NULL, actor_kind TEXT NOT NULL DEFAULT 'super_admin',
+            expires_at TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        INSERT INTO sessions_phase2(id,admin_id,actor_kind,expires_at,created_at)
+            SELECT id,admin_id,actor_kind,expires_at,created_at FROM sessions;
+        DROP TABLE sessions;
+        ALTER TABLE sessions_phase2 RENAME TO sessions;"#).execute(db).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_sessions_admin ON sessions(admin_id);").execute(db).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);").execute(db).await?;
+    }
     Ok(())
 }

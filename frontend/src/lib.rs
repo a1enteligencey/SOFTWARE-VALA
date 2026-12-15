@@ -20,18 +20,18 @@ fn route()->String{web_sys::window().and_then(|w|w.location().pathname().ok()).u
 
 #[component] fn Brand()->impl IntoView{view!{<div class="brand"><span class="brand-mark">"SV"</span><div><strong>"SOFTWARE VALA"</strong><span>"SUPER ADMIN"</span></div></div>}}
 
-#[component] fn AuthScreen(screen:RwSignal<Screen>,csrf:RwSignal<String>,error:RwSignal<String>)->impl IntoView{
+#[component] fn AuthScreen(screen:RwSignal<Screen>,csrf:RwSignal<String>,error:RwSignal<String>,actor:RwSignal<Option<AuthUser>>)->impl IntoView{
  let email=RwSignal::new(String::new()); let password=RwSignal::new(String::new()); let bootstrap=RwSignal::new(String::new()); let busy=RwSignal::new(false);
- let submit=move|ev:leptos::ev::SubmitEvent|{ev.prevent_default();if busy.get(){return}busy.set(true);error.set(String::new());let setup=screen.get()==Screen::Setup;let body=if setup{serde_json::to_string(&SetupRequest{bootstrap_token:bootstrap.get(),email:email.get(),password:password.get()}).unwrap()}else{serde_json::to_string(&LoginRequest{email:email.get(),password:password.get()}).unwrap()};let csrfv=csrf.get();let screen=screen;let error=error;let busy=busy;spawn_local(async move{let result=if setup{api::<AuthResponse>("POST","/api/auth/setup",Some(&body),Some(&csrfv)).await}else{api::<AuthResponse>("POST","/api/auth/login",Some(&body),Some(&csrfv)).await};match result{Ok((_,r)) if r.authenticated=>screen.set(Screen::App),Ok(_) if setup=>{screen.set(Screen::Login);error.set("Super Admin created. Sign in.".to_owned())},Ok(_)=>error.set("Authentication incomplete.".to_owned()),Err(m)=>error.set(m)}busy.set(false);});};
+ let submit=move|ev:leptos::ev::SubmitEvent|{ev.prevent_default();if busy.get(){return}busy.set(true);error.set(String::new());let setup=screen.get()==Screen::Setup;let body=if setup{serde_json::to_string(&SetupRequest{bootstrap_token:bootstrap.get(),email:email.get(),password:password.get()}).unwrap()}else{serde_json::to_string(&LoginRequest{email:email.get(),password:password.get()}).unwrap()};let csrfv=csrf.get();let screen=screen;let error=error;let busy=busy;spawn_local(async move{let result=if setup{api::<AuthResponse>("POST","/api/auth/setup",Some(&body),Some(&csrfv)).await}else{api::<AuthResponse>("POST","/api/auth/login",Some(&body),Some(&csrfv)).await};match result{Ok((_,r)) if r.authenticated=>{actor.set(r.user);screen.set(Screen::App)},Ok(_) if setup=>{screen.set(Screen::Login);error.set("Super Admin created. Sign in.".to_owned())},Ok(_)=>error.set("Authentication incomplete.".to_owned()),Err(m)=>error.set(m)}busy.set(false);});};
  view!{<main class="auth-page"><div class="aurora" aria-hidden="true"></div><section class="auth-card"><Brand/><div class="auth-heading"><span class="eyebrow">"SECURE CONTROL PLANE"</span><h1>{move||if screen.get()==Screen::Setup{"Create Super Admin"}else{"Welcome back"}}</h1><p>{move||if screen.get()==Screen::Setup{"One-time secure bootstrap."}else{"Sign in to your control plane."}}</p></div><form on:submit=submit><Show when=move||screen.get()==Screen::Setup fallback=||()><label><span>"One-time setup token"</span><input type="password" prop:value=move||bootstrap.get() on:input=move|ev|bootstrap.set(event_target_value(&ev)) required/></label></Show><label><span>"Email"</span><input type="email" autocomplete="username" prop:value=move||email.get() on:input=move|ev|email.set(event_target_value(&ev)) required/></label><label><span>"Password"</span><input type="password" autocomplete="current-password" prop:value=move||password.get() on:input=move|ev|password.set(event_target_value(&ev)) required/></label><p class="form-error" role="alert">{move||error.get()}</p><button class="primary-button" disabled=move||busy.get()>{move||if busy.get(){"Please wait..."}else if screen.get()==Screen::Setup{"Create Super Admin"}else{"Sign in"}}</button></form><p class="security-note">"Protected by Argon2, secure cookies, CSRF checks and audited access."</p></section></main>}
 }
 
-#[component] fn Sidebar()->impl IntoView{
- let items=[("Overview","/","⌂"),("Boss Approval","/boss","✓"),("AYRA AI CEO","/ceo","AI"),("Tenants & Roles","/super-admin/tenants","T"),("Development","/development","D"),("Factory","/factory","F"),("Marketplace","/marketplace","M"),("Leads","/leads","L"),("Support","/support","S"),("Settings","/settings","⚙")]; let current=route();
+#[component] fn Sidebar(role: String)->impl IntoView{
+ let items=if role=="boss" { vec![("Boss Approval","/boss","✓")]} else { vec![("Overview","/","⌂"),("Boss Approval","/boss","✓"),("AYRA AI CEO","/ceo","AI"),("Tenants & Roles","/super-admin/tenants","T"),("Development","/development","D"),("Factory","/factory","F"),("Marketplace","/marketplace","M"),("Leads","/leads","L"),("Support","/support","S"),("Settings","/settings","⚙")]}; let current=route();
  view!{<aside class="sidebar"><Brand/><nav>{items.into_iter().map(|(label,path,icon)|{let active=current==path|| (path=="/"&&current=="/");view!{<a class=if active{"nav-item active"}else{"nav-item"} href=path><span class="nav-icon">{icon}</span><span>{label}</span>{if path!="/"&&matches!(path,"/development"|"/factory"|"/marketplace"|"/leads"|"/support"|"/settings"){view!{<small>"Phase 2"</small>}.into_any()}else{().into_any()}}</a>}}).collect_view()}</nav><div class="sidebar-foot"><span class="status-dot success"></span><span>"Secure session"</span></div></aside>}
 }
 
-#[component] fn Topbar()->impl IntoView{view!{<header class="topbar"><div><span class="eyebrow">"CONTROL CENTER"</span><h1>{move||match route().as_str(){"/boss"=>"Boss Approval", "/ceo"=>"AYRA AI CEO Control", "/super-admin/tenants"=>"Tenants & Roles", _=>"Super Admin Overview"}}</h1></div><div class="topbar-actions"><span class="health-chip"><span class="status-dot success"></span>"healthy"</span><span class="role-badge">"SUPER ADMIN"</span></div></header>}}
+#[component] fn Topbar(role: String)->impl IntoView{view!{<header class="topbar"><div><span class="eyebrow">"CONTROL CENTER"</span><h1>{move||match route().as_str(){"/boss"=>"Boss Approval", "/ceo"=>"AYRA AI CEO Control", "/super-admin/tenants"=>"Tenants & Roles", _=>"Super Admin Overview"}}</h1></div><div class="topbar-actions"><span class="health-chip"><span class="status-dot success"></span>"healthy"</span><span class="role-badge">{role.replace("_", " ").to_uppercase()}</span></div></header>}}
 
 #[component] fn EmptyState(title:&'static str)->impl IntoView{view!{<div class="empty-state"><strong>{title}</strong><p>"No records yet. This state is real and not sample data."</p></div>}}
 
@@ -193,8 +193,35 @@ fn StatusCard(title: &'static str, entry: impl Fn() -> Option<CeoRegistryEntry> 
 
 #[component] fn Placeholder(path:String)->impl IntoView{let label=match path.as_str(){"/development"=>"Development #3", "/factory"=>"Factory", "/marketplace"=>"Marketplace", "/reseller"=>"Reseller", "/franchise"=>"Franchise", "/client"=>"Client", "/leads"=>"Leads", "/support"=>"Support", "/settings"=>"Settings", _=>"Module"};view!{<div class="page"><div class="placeholder"><span class="eyebrow">"HONEST PLACEHOLDER"</span><h2>{label}</h2><p>"This module is not implemented yet. No sample data or fake status is shown."</p></div></div>}}
 
-#[component] fn Shell(csrf:RwSignal<String>)->impl IntoView{let path=route();view!{<div class="app-shell"><Sidebar/><section class="workspace"><Topbar/><main class="dashboard-content">{match path.as_str(){"/"=>view!{<Overview/>}.into_any(),"/boss"=>view!{<BossPage csrf/>}.into_any(),"/ceo"=>view!{<CeoPage csrf/>}.into_any(),"/super-admin/tenants"=>view!{<TenantsPage csrf/>}.into_any(),_=>view!{<Placeholder path=path/>}.into_any()}}</main></section></div>}}
+#[component] fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{let path=route();let role=actor.role.clone();let allowed=role=="super_admin" || (role=="boss" && path=="/boss");if !allowed { return view!{<main class="auth-page"><section class="auth-card"><span class="eyebrow">"403 FORBIDDEN"</span><h1>"Access denied"</h1><p>"Your role does not have access to this route."</p></section></main>}.into_any(); } view!{<div class="app-shell"><Sidebar role=role.clone()/><section class="workspace"><Topbar role=role/><main class="dashboard-content">{match path.as_str(){"/"=>view!{<Overview/>}.into_any(),"/boss"=>view!{<BossPage csrf/>}.into_any(),"/ceo"=>view!{<CeoPage csrf/>}.into_any(),"/super-admin/tenants"=>view!{<TenantsPage csrf/>}.into_any(),_=>view!{<Placeholder path=path/>}.into_any()}}</main></section></div>}.into_any()}
 
-#[component] pub fn App()->impl IntoView{let screen=RwSignal::new(Screen::Loading);let csrf=RwSignal::new(String::new());let error=RwSignal::new(String::new());spawn_local(async move{if let Ok(t)=load_csrf().await{csrf.set(t)}match api::<AuthResponse>("GET","/api/auth/me",None,None).await{Ok((_,r)) if r.authenticated=>screen.set(Screen::App),_=>match api::<SetupStatus>("GET","/api/auth/status",None,None).await{Ok((_,s))=>screen.set(if s.setup_required{Screen::Setup}else{Screen::Login}),Err(m)=>{error.set(m);screen.set(Screen::Login)}}}});view!{<div class="app-root">{move||match screen.get(){Screen::Loading=>view!{<main class="loading-screen"><span class="status-dot success"></span>"Loading secure control plane..."</main>}.into_any(),Screen::Setup|Screen::Login=>view!{<AuthScreen screen csrf error/>}.into_any(),Screen::App=>view!{<Shell csrf/>}.into_any()}}</div>}}
+#[component]
+pub fn App() -> impl IntoView {
+    let screen = RwSignal::new(Screen::Loading);
+    let csrf = RwSignal::new(String::new());
+    let error = RwSignal::new(String::new());
+    let actor = RwSignal::new(None::<AuthUser>);
+    spawn_local(async move {
+        if let Ok(token) = load_csrf().await { csrf.set(token); }
+        match api::<AuthResponse>("GET", "/api/auth/me", None, None).await {
+            Ok((_, response)) if response.authenticated => { actor.set(response.user); screen.set(Screen::App); }
+            _ => match api::<SetupStatus>("GET", "/api/auth/status", None, None).await {
+                Ok((_, status)) => screen.set(if status.setup_required { Screen::Setup } else { Screen::Login }),
+                Err(message) => { error.set(message); screen.set(Screen::Login); }
+            }
+        }
+    });
+    view! {
+        <div class="app-root">{move || match screen.get() {
+            Screen::Loading => view! { <main class="loading-screen"><span class="status-dot success"></span>"Loading secure control plane..."</main> }.into_any(),
+            Screen::Setup | Screen::Login => view! { <AuthScreen screen csrf error actor/> }.into_any(),
+            Screen::App => match actor.get() {
+                Some(user) => view! { <Shell csrf actor=user/> }.into_any(),
+                None => view! { <main class="loading-screen">"Loading authenticated session..."</main> }.into_any(),
+            },
+        }}</div>
+    }
+}
+
 
 #[wasm_bindgen::prelude::wasm_bindgen(start)] pub fn start()->Result<(),wasm_bindgen::JsValue>{console_error_panic_hook::set_once();leptos::mount::mount_to_body(App);Ok(())}

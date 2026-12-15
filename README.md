@@ -4,20 +4,24 @@ Fresh Rust workspace for the AYRA AI control plane.
 
 ## Components
 
-- `backend`: Axum + Tokio API, SQLite persistence, Argon2 password hashing, secure sessions, CSRF, rate limiting, RBAC, and audit logs.
-- `frontend`: Leptos + WASM Super Admin setup/login/dashboard.
+- `backend`: Axum + Tokio, SQLite, Argon2, secure sessions, CSRF, rate limiting, RBAC, audit logs, Boss approvals, CEO runtime registry, tenants, and users.
+- `frontend`: Leptos + WASM Super Admin, Boss Approval, CEO Control, Tenants & Roles, and honest placeholders for later modules.
 - `shared`: API contracts shared by backend and frontend.
 
 ## Secure bootstrap
 
-The first Super Admin is created once through `POST /api/auth/setup`. The server requires `AYRAAI_BOOTSTRAP_TOKEN` to be set to a high-entropy one-time token. The endpoint is disabled after the first account exists. The token and generated credentials are stored only in root-readable files on the VPS and are never exposed in the UI or logs.
+The first Super Admin is created once through `POST /api/auth/setup`. The server requires `AYRAAI_BOOTSTRAP_TOKEN` to be set to a high-entropy one-time token. The endpoint is disabled after the first account exists.
+
+## Runtime checks
+
+CEO status is determined from real probes. `AYRAAI_OLLAMA_URL`, `AYRAAI_OPENHANDS_URL`, `AYRAAI_AGENT_ZERO_URL`, and `AYRAAI_BROWSER_URL` configure optional endpoints. Missing configuration is reported as `not_configured`; failed probes are `unavailable`.
 
 ## Build
 
 ```sh
 cargo test --workspace
 cargo build --release -p ayraai-backend
-cd frontend && trunk build --release
+cd frontend && trunk build --release --no-sri
 ```
 
 ## Runtime
