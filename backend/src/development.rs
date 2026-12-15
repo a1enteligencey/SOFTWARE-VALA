@@ -18,6 +18,7 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use std::{
+    collections::HashSet,
     io::{self},
     path::{Path as FsPath, PathBuf},
 };
@@ -302,15 +303,27 @@ async fn export_zip(
         let output = std::fs::File::create(zip_path_for_write)?;
         let mut writer = zip::ZipWriter::new(output);
         let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).unix_permissions(0o600);
+        let mut entry_names = HashSet::new();
         for file in included {
-            writer.start_file(file.filename, options)?;
+            let entry_name = if entry_names.insert(file.filename.clone()) {
+                file.filename
+            } else {
+                format!("{}-{}", file.id, file.filename)
+            };
+            writer.start_file(entry_name, options)?;
             let mut source = std::fs::File::open(file.storage_path)?;
             io::copy(&mut source, &mut writer)?;
         }
         let output = writer.finish()?;
         output.metadata().map(|m| m.len()).map_err(io::Error::other)
-    }).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "zip creation failed"))?;
-    let zip_size = result.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "zip creation failed"))?;
+    }).await.map_err(|e| {
+        tracing::error!(error=%e, "zip task failed");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "zip creation failed")
+    })?;
+    let zip_size = result.map_err(|e| {
+        tracing::error!(error=%e, "zip write failed");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "zip creation failed")
+    })?;
     let included_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM uploaded_files WHERE project_id=?").bind(&project_id).fetch_one(&state.db).await.unwrap_or(0) as usize - excluded;
     audit(&state, "zip.export", &actor.email, Some(&format!("project={project_id} included={included_count} excluded={excluded} size={zip_size}"))).await;
     let file = fs::File::open(&zip_path).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "zip unavailable"))?;
