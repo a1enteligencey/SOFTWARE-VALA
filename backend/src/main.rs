@@ -2,6 +2,7 @@ mod app;
 mod auth;
 mod db;
 mod development;
+mod ayra;
 mod state;
 
 #[tokio::main]

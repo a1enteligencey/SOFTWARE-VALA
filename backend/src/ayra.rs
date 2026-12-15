@@ -1,0 +1,261 @@
+use crate::{auth, state::AppState};
+use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::{get, post}, Json, Router};
+use ayraai_shared::{ApiError, AyraMessageEntry, AyraMessageRequest, AyraMessageResponse, AyraStatusResponse, TranslationRequest, TranslationResponse};
+use chrono::Utc;
+use sqlx::FromRow;
+use uuid::Uuid;
+
+fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<ApiError>) {
+    (status, Json(ApiError { error: message.to_owned() }))
+}
+fn now() -> String { Utc::now().to_rfc3339() }
+
+#[derive(Debug, FromRow)]
+struct AyraMessageRecord {
+    id: String,
+    project_id: String,
+    input_mode: String,
+    user_text: String,
+    detected_lang: String,
+    translated_text: String,
+    reply_text: String,
+    reply_lang: String,
+    state: String,
+    task_id: Option<String>,
+    note: Option<String>,
+    created_at: String,
+}
+
+fn capitalize(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+fn detect_language(text: &str) -> &'static str {
+    if text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c)) { "hi" }
+    else if text.chars().any(|c| c.is_ascii_alphabetic()) { "en" }
+    else { "unknown" }
+}
+
+fn basic_translate(text: &str, target: &str) -> String {
+    let dictionary = [
+        ("hello", "नमस्ते"), ("namaste", "नमस्ते"), ("project", "प्रोजेक्ट"), ("verify", "जांचो"),
+        ("upload", "अपलोड"), ("file", "फाइल"), ("zip", "ज़िप"), ("task", "टास्क"),
+        ("test", "टेस्ट"), ("deploy", "डिप्लॉय"), ("status", "स्थिति"), ("start", "शुरू"),
+        ("done", "पूरा"), ("error", "त्रुटि"), ("help", "मदद"), ("stop", "रोको"),
+        ("check", "चेक"), ("build", "बिल्ड"), ("run", "चलाओ"), ("open", "खोलो"),
+        ("save", "सेव"), ("ok", "ठीक"), ("नमस्ते", "hello"), ("प्रोजेक्ट", "project"),
+        ("जांचो", "verify"), ("अपलोड", "upload"), ("फाइल", "file"), ("ज़िप", "zip"),
+        ("टास्क", "task"), ("टेस्ट", "test"), ("डिप्लॉय", "deploy"), ("स्थिति", "status"),
+        ("शुरू", "start"), ("पूरा", "done"), ("त्रुटि", "error"), ("मदद", "help"),
+        ("रोको", "stop"), ("चेक", "check"), ("बिल्ड", "build"), ("चलाओ", "run"),
+        ("खोलो", "open"), ("सेव", "save"), ("ठीक", "ok"),
+    ];
+    let mut output = text.to_owned();
+    for (from, to) in dictionary {
+        let from_is_hindi = from.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c));
+        if (target == "hi" && !from_is_hindi) || (target == "en" && from_is_hindi) {
+            let folded = output.to_lowercase();
+            if folded.contains(&from.to_lowercase()) {
+                output = output.replace(from, to);
+                output = output.replace(&from.to_ascii_uppercase(), to);
+                output = output.replace(&capitalize(from), to);
+            }
+        }
+    }
+    output
+}
+
+async fn audit(state: &AppState, action: &str, actor: &str, details: Option<&str>) {
+    let _ = sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES (?, ?, ?, 'success', ?, ?)")
+        .bind(Uuid::new_v4().to_string()).bind(action).bind(actor).bind(details).bind(now()).execute(&state.db).await;
+}
+
+pub async fn translate(
+    State(state): State<AppState>, headers: HeaderMap, Json(req): Json<TranslationRequest>,
+) -> Result<Json<TranslationResponse>, (StatusCode, Json<ApiError>)> {
+    auth::require_admin(&state, &headers).await?;
+    if !auth::validate_csrf(&headers) { return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token")); }
+    if !matches!(req.target.as_str(), "hi" | "en") { return Err(api_error(StatusCode::BAD_REQUEST, "target must be hi or en")); }
+    let text = req.text.trim();
+    if text.is_empty() || text.len() > 2000 { return Err(api_error(StatusCode::BAD_REQUEST, "text must be 1-2000 characters")); }
+    Ok(Json(TranslationResponse {
+        detected_lang: detect_language(text).to_owned(),
+        translated_text: basic_translate(text, &req.target),
+        engine: "basic_local_hi_en".to_owned(),
+        note: "Basic local translation; full LLM translation not connected".to_owned(),
+    }))
+}
+
+async fn create_task_for_message(state: &AppState, project_id: &str, actor_email: &str, title: &str) -> Result<String, (StatusCode, Json<ApiError>)> {
+    let id = Uuid::new_v4().to_string();
+    let timestamp = now();
+    sqlx::query("INSERT INTO tasks(id,project_id,title,description,status,note,created_by,created_at,updated_at) VALUES (?, ?, ?, NULL, 'queued', 'agent runtime not connected (Ollama unavailable)', ?, ?, ?)")
+        .bind(&id).bind(project_id).bind(title).bind(actor_email).bind(&timestamp).bind(&timestamp).execute(&state.db).await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    audit(state, "task.queued", actor_email, Some(&format!("project={project_id} task={id} title={title}"))).await;
+    Ok(id)
+}
+
+pub async fn create_message(
+    State(state): State<AppState>, headers: HeaderMap, Path(project_id): Path<String>, Json(req): Json<AyraMessageRequest>,
+) -> Result<(StatusCode, Json<AyraMessageResponse>), (StatusCode, Json<ApiError>)> {
+    let actor = auth::require_admin(&state, &headers).await?;
+    if !auth::validate_csrf(&headers) { return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token")); }
+    if !matches!(req.input_mode.as_str(), "text" | "voice") { return Err(api_error(StatusCode::BAD_REQUEST, "input_mode must be text or voice")); }
+    let hint = req.language_hint.as_deref().unwrap_or("auto");
+    if !matches!(hint, "auto" | "en" | "hi") { return Err(api_error(StatusCode::BAD_REQUEST, "language_hint must be auto, en or hi")); }
+    let text = req.text.trim();
+    if text.is_empty() || text.len() > 2000 { return Err(api_error(StatusCode::BAD_REQUEST, "text must be 1-2000 characters")); }
+    let project_exists: bool = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM projects WHERE id=? AND owner_email=?")
+        .bind(&project_id).bind(&actor.email).fetch_one(&state.db).await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))? > 0;
+    if !project_exists { return Err(api_error(StatusCode::NOT_FOUND, "project not found")); }
+
+    let detected = detect_language(text);
+    let reply_lang = if hint == "auto" { detected } else { hint };
+    let reply_lang = if reply_lang == "unknown" { "en" } else { reply_lang };
+    let translated = if detected == "hi" { basic_translate(text, "en") } else { text.to_owned() };
+    let title = translated.chars().take(500).collect::<String>();
+    let task_id = create_task_for_message(&state, &project_id, &actor.email, &title).await?;
+    let reply_text = if reply_lang == "hi" {
+        format!("समझ गया: {} — कार्य कतार में जोड़ दिया गया है। AI रनटाइम अभी कनेक्ट नहीं है (Ollama उपलब्ध नहीं)।", text)
+    } else {
+        format!("Understood: {} — task queued. AI runtime is not connected yet (Ollama unavailable).", translated)
+    };
+    let note = "agent runtime not connected (Ollama unavailable)";
+    let message_id = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO ayra_messages(id,project_id,input_mode,user_text,detected_lang,translated_text,reply_text,reply_lang,state,task_id,note,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)")
+        .bind(&message_id).bind(&project_id).bind(&req.input_mode).bind(text).bind(detected).bind(&translated).bind(&reply_text).bind(reply_lang).bind(&task_id).bind(note).bind(now()).execute(&state.db).await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    audit(&state, "ayra.message", &actor.email, Some(&format!("project={project_id} message={message_id} mode={} lang={detected}", req.input_mode))).await;
+    Ok((StatusCode::CREATED, Json(AyraMessageResponse { message_id, detected_lang:detected.to_owned(), translated_text:translated, reply_text, reply_lang:reply_lang.to_owned(), state:"queued".to_owned(), task_id, note:note.to_owned() })))
+}
+
+pub async fn list_messages(
+    State(state): State<AppState>, headers: HeaderMap, Path(project_id): Path<String>,
+) -> Result<Json<Vec<AyraMessageEntry>>, (StatusCode, Json<ApiError>)> {
+    let actor = auth::require_admin(&state, &headers).await?;
+    let project_exists: bool = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM projects WHERE id=? AND owner_email=?")
+        .bind(&project_id).bind(&actor.email).fetch_one(&state.db).await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))? > 0;
+    if !project_exists { return Err(api_error(StatusCode::NOT_FOUND, "project not found")); }
+    let rows = sqlx::query_as::<_, AyraMessageRecord>(
+        "SELECT id,project_id,input_mode,user_text,detected_lang,translated_text,reply_text,reply_lang,state,task_id,note,created_at FROM ayra_messages WHERE project_id=? ORDER BY created_at DESC LIMIT 50",
+    ).bind(&project_id).fetch_all(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    Ok(Json(rows.into_iter().map(|r| AyraMessageEntry { id:r.id, project_id:r.project_id, input_mode:r.input_mode, user_text:r.user_text, detected_lang:r.detected_lang, translated_text:r.translated_text, reply_text:r.reply_text, reply_lang:r.reply_lang, state:r.state, task_id:r.task_id, note:r.note, created_at:r.created_at }).collect()))
+}
+
+pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<AyraStatusResponse>, (StatusCode, Json<ApiError>)> {
+    auth::require_admin(&state, &headers).await?;
+    Ok(Json(AyraStatusResponse {
+        llm_runtime:"unavailable (Ollama not installed)".to_owned(),
+        translation_engine:"basic_local_hi_en".to_owned(),
+        voice_frontend:"browser_web_speech".to_owned(),
+        agent_runtime:"not connected".to_owned(),
+        note:"Deterministic local translation and queued tasks only; full AI runtime is not connected".to_owned(),
+    }))
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/development/translate", post(translate))
+        .route("/api/development/ayra/status", get(status))
+        .route("/api/development/projects/{project_id}/ayra/messages", get(list_messages).post(create_message))
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{app, db, state::AppState};
+    use axum::{body::{to_bytes, Body}, http::{Method, Request}};
+    use std::{collections::HashMap, sync::Arc};
+    use tempfile::TempDir;
+    use tokio::sync::Mutex;
+    use tower::ServiceExt;
+
+    async fn test_state(root: &TempDir) -> AppState {
+        let db = db::connect(root.path().join("test.db").to_str().unwrap()).await.unwrap();
+        db::migrate(&db).await.unwrap();
+        AppState { db, bootstrap_token: None, login_attempts: Arc::new(Mutex::new(HashMap::new())) }
+    }
+
+    async fn seed_owner(state: &AppState, email: &str) -> String {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO super_admins(id,email,password_hash,role,created_at) VALUES (?, ?, 'test', 'super_admin', ?)")
+            .bind(&id).bind(email).bind(now()).execute(&state.db).await.unwrap();
+        let session = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO sessions(id,admin_id,actor_kind,expires_at,created_at) VALUES (?, ?, 'super_admin', '2099-01-01T00:00:00Z', ?)")
+            .bind(&session).bind(&id).bind(now()).execute(&state.db).await.unwrap();
+        session
+    }
+
+    fn request(method: Method, uri: &str, session: Option<&str>, csrf: bool, body: impl Into<Body>) -> Request<Body> {
+        let mut builder = Request::builder().method(method.clone()).uri(uri);
+        if method == Method::POST { builder = builder.header("content-type", "application/json"); }
+        let mut cookies = Vec::new();
+        if let Some(session) = session { cookies.push(format!("ayra_session={session}")); }
+        if csrf { cookies.push("ayra_csrf=test-csrf".to_owned()); builder = builder.header("x-csrf-token", "test-csrf"); }
+        if !cookies.is_empty() { builder = builder.header("cookie", cookies.join("; ")); }
+        builder.body(body.into()).unwrap()
+    }
+
+    #[test]
+    fn deterministic_translation_detection_and_mapping() {
+        assert_eq!(detect_language("मेरा प्रोजेक्ट जांचो"), "hi");
+        assert_eq!(detect_language("Verify the project"), "en");
+        assert_eq!(detect_language("12345"), "unknown");
+        assert_eq!(basic_translate("Verify the project", "hi"), "जांचो the प्रोजेक्ट");
+        assert_eq!(basic_translate("मेरा प्रोजेक्ट जांचो", "en"), "मेरा project verify");
+        assert_eq!(basic_translate("unknown phrase", "hi"), "unknown phrase");
+    }
+
+    #[tokio::test]
+    async fn ayra_message_flow_and_guards() {
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(&root).await;
+        let owner = seed_owner(&state, "owner@example.test").await;
+        let app = app::router(state.clone());
+        let project_id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO projects(id,name,owner_email,status,created_at) VALUES (?, 'AYRA Test', 'owner@example.test', 'active', ?)")
+            .bind(&project_id).bind(now()).execute(&state.db).await.unwrap();
+
+        let response = app.clone().oneshot(request(Method::POST, &format!("/api/development/projects/{project_id}/ayra/messages"), Some(&owner), true, Body::from(r#"{"text":"मेरा प्रोजेक्ट जांचो","input_mode":"text","language_hint":"auto"}"#))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let message: AyraMessageResponse = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+        assert_eq!(message.detected_lang, "hi");
+        assert_eq!(message.reply_lang, "hi");
+        assert_eq!(message.state, "queued");
+        assert!(message.reply_text.contains("AI रनटाइम"));
+        assert!(message.note.contains("Ollama unavailable"));
+
+        let task_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE id=? AND status='queued'").bind(&message.task_id).fetch_one(&state.db).await.unwrap();
+        assert_eq!(task_count, 1);
+        let message_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ayra_messages WHERE id=? AND task_id=?").bind(&message.message_id).bind(&message.task_id).fetch_one(&state.db).await.unwrap();
+        assert_eq!(message_count, 1);
+        let audit_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action='ayra.message' AND details LIKE ?").bind(format!("%{}%", message.message_id)).fetch_one(&state.db).await.unwrap();
+        assert_eq!(audit_count, 1);
+
+        let response = app.clone().oneshot(request(Method::GET, &format!("/api/development/projects/{project_id}/ayra/messages"), Some(&owner), false, Body::empty())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let messages: Vec<AyraMessageEntry> = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+        assert_eq!(messages.len(), 1);
+
+        let response = app.clone().oneshot(request(Method::POST, &format!("/api/development/projects/{project_id}/ayra/messages"), Some(&owner), false, Body::from(r#"{"text":"hello","input_mode":"text"}"#))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app.clone().oneshot(request(Method::POST, &format!("/api/development/projects/{project_id}/ayra/messages"), None, true, Body::from(r#"{"text":"hello","input_mode":"text"}"#))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = app.clone().oneshot(request(Method::GET, "/api/development/projects/00000000-0000-0000-0000-000000000000/ayra/messages", Some(&owner), false, Body::empty())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let response = app.clone().oneshot(request(Method::GET, "/api/development/ayra/status", Some(&owner), false, Body::empty())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let status: AyraStatusResponse = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+        assert_eq!(status.llm_runtime, "unavailable (Ollama not installed)");
+        assert_eq!(status.translation_engine, "basic_local_hi_en");
+    }
+}

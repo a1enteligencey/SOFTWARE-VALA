@@ -56,3 +56,17 @@ pub struct DevelopmentTaskEntry { pub id: String, pub project_id: String, pub ti
 pub struct CsrfResponse { pub csrf_token: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApiError { pub error: String }
+
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TranslationRequest { pub text: String, pub target: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TranslationResponse { pub detected_lang: String, pub translated_text: String, pub engine: String, pub note: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AyraMessageRequest { pub text: String, pub input_mode: String, pub language_hint: Option<String> }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AyraMessageResponse { pub message_id: String, pub detected_lang: String, pub translated_text: String, pub reply_text: String, pub reply_lang: String, pub state: String, pub task_id: String, pub note: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AyraMessageEntry { pub id: String, pub project_id: String, pub input_mode: String, pub user_text: String, pub detected_lang: String, pub translated_text: String, pub reply_text: String, pub reply_lang: String, pub state: String, pub task_id: Option<String>, pub note: Option<String>, pub created_at: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AyraStatusResponse { pub llm_runtime: String, pub translation_engine: String, pub voice_frontend: String, pub agent_runtime: String, pub note: String }

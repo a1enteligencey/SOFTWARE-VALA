@@ -74,7 +74,16 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
-    CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);"#).execute(db).await?;
+    CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
+    CREATE TABLE IF NOT EXISTS ayra_messages (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, input_mode TEXT NOT NULL,
+        user_text TEXT NOT NULL, detected_lang TEXT NOT NULL, translated_text TEXT NOT NULL,
+        reply_text TEXT NOT NULL, reply_lang TEXT NOT NULL, state TEXT NOT NULL,
+        task_id TEXT, note TEXT, created_at TEXT NOT NULL,
+        FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_ayra_messages_project ON ayra_messages(project_id);
+    CREATE INDEX IF NOT EXISTS idx_ayra_messages_created ON ayra_messages(created_at DESC);"#).execute(db).await?;
 
     add_column_if_missing(db, "boss_approvals", "description", "TEXT NOT NULL DEFAULT ''").await?;
     add_column_if_missing(db, "boss_approvals", "requested_by", "TEXT NOT NULL DEFAULT 'unknown'").await?;
