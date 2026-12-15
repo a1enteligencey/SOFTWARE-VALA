@@ -12,7 +12,7 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         role TEXT NOT NULL DEFAULT 'super_admin', created_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS sessions (
-        id TEXT PRIMARY KEY, admin_id TEXT NOT NULL, expires_at TEXT NOT NOT NULL,
+        id TEXT PRIMARY KEY, admin_id TEXT NOT NULL, expires_at TEXT NOT NULL,
         created_at TEXT NOT NULL, FOREIGN KEY(admin_id) REFERENCES super_admins(id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_sessions_admin ON sessions(admin_id);
