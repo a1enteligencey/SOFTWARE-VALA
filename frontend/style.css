@@ -230,3 +230,22 @@ th { color:var(--muted); font-size:10px; letter-spacing:.08em; text-transform:up
 .shared-ayra-top { min-height:0; padding:14px; overflow:hidden; border-bottom:1px solid rgba(255,255,255,.06); }
 .shared-ayra-output { min-height:0; padding:14px; overflow:auto; border-bottom:1px solid rgba(255,255,255,.06); }
 .shared-ayra-command { min-height:0; padding:12px 14px; overflow:hidden; }
+.mobile-nav-toggle,.mobile-ayra-toggle { display:none; }
+@media (max-width:899px) {
+  .app-shell.module-app-shell { display:grid; grid-template-columns:minmax(0,1fr); }
+  .module-app-shell .sidebar { position:fixed; z-index:40; left:-280px; top:0; bottom:0; width:260px; min-height:100vh; transition:transform .22s ease; box-shadow:18px 0 50px rgba(0,0,0,.38); }
+  .module-app-shell.sidebar-open .sidebar { transform:translateX(280px); }
+  .module-app-shell .workspace { width:100%; }
+  .mobile-nav-toggle { display:grid; position:fixed; z-index:45; left:12px; bottom:18px; width:44px; height:44px; place-items:center; border:1px solid var(--border); border-radius:12px; background:var(--card); color:var(--text); }
+  .shared-ayra-panel,.ayra-panel { position:fixed; z-index:42; left:10px; right:10px; bottom:-560px; width:auto; height:min(520px,70vh); grid-template-rows:40fr 40fr 20fr; border:1px solid var(--border); border-radius:18px 18px 0 0; box-shadow:0 -24px 60px rgba(0,0,0,.42); transition:transform .24s ease,bottom .24s ease; }
+  .shared-ayra-panel.ayra-open,.ayra-panel.ayra-open { bottom:0; }
+  .mobile-ayra-toggle { display:grid; position:fixed; z-index:44; right:14px; bottom:18px; min-width:44px; height:44px; place-items:center; border:1px solid rgba(34,211,238,.35); border-radius:12px; background:var(--card); color:var(--cyan); font-size:10px; font-weight:700; }
+  .shared-ayra-top,.ayra-panel-top { min-height:0; }
+  .shared-ayra-output,.ayra-panel-output { min-height:0; }
+  .shared-ayra-command,.ayra-panel-command { min-height:0; }
+  .composer-row { grid-template-columns:44px minmax(0,1fr) 44px; }
+  .attach-button,.send-button { height:44px; }
+  .icon-button { min-width:44px; min-height:44px; }
+  .topbar { padding-left:64px; }
+}
+@media (prefers-reduced-motion: reduce) { .shared-ayra-panel,.ayra-panel,.module-app-shell .sidebar { transition:none; } }
