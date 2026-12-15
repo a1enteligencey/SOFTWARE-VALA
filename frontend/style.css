@@ -259,3 +259,26 @@ th { color:var(--muted); font-size:10px; letter-spacing:.08em; text-transform:up
 }
 @media (prefers-reduced-motion: reduce) { .shared-ayra-panel,.ayra-panel,.module-app-shell .sidebar { transition:none; } }
 @media (max-width:899px) { .development-mobile-nav-toggle { display:grid !important; position:fixed; z-index:45; left:12px; bottom:18px; width:44px; height:44px; place-items:center; border:1px solid var(--border); border-radius:12px; background:var(--card); color:var(--text); } .development-workspace { display:block; overflow:hidden; } .development-sidebar { position:fixed; z-index:40; left:-280px; top:0; bottom:0; width:260px; min-height:100vh; border-right:1px solid var(--border); transition:transform .22s ease; box-shadow:18px 0 50px rgba(0,0,0,.38); } .development-workspace.sidebar-open .development-sidebar { left:0; } .development-center { min-height:calc(100vh - 72px); } }
+
+@media (max-width:899px) {
+  .development-workspace { display:block !important; min-height:100dvh; height:100dvh; overflow:hidden; }
+  .development-sidebar, .development-mobile-nav-toggle, .development-center { display:none !important; }
+  .ayra-panel { position:fixed !important; inset:0 !important; z-index:50 !important; width:100% !important; height:100dvh !important; min-height:100dvh !important; left:0 !important; right:0 !important; bottom:0 !important; border:0 !important; border-radius:0 !important; box-shadow:none !important; padding:0 !important; grid-template-rows:40fr 40fr 20fr !important; }
+  .ayra-panel-top { padding:12px 14px 10px; }
+  .ayra-header { padding:0 2px 8px; }
+  .ayra-icon-row { display:grid; grid-template-columns:repeat(4,44px); justify-content:center; gap:10px; padding:8px 0; }
+  .ayra-icon-row .icon-button { width:44px; height:44px; border-radius:12px; }
+  .ayra-panel-top .ayra-avatar-video { width:100%; height:calc(100% - 118px) !important; max-height:none; margin:6px 0 0; border-radius:16px; }
+  .ayra-panel-output { padding:10px 14px; }
+  .ayra-panel-command { padding:8px 12px; align-content:end; }
+  .composer-tools { display:grid; grid-template-columns:44px minmax(0,44px) 44px; justify-content:end; gap:8px; }
+  .composer-tools .icon-button:nth-child(1), .composer-tools .icon-button:nth-child(2), .composer-tools select { display:none; }
+  .composer-tools .icon-button:nth-child(3) { display:grid; grid-column:3; width:44px; height:44px; }
+  .composer-row { grid-template-columns:44px minmax(0,1fr) 44px; min-height:44px; }
+  .attach-button, .send-button { width:44px; height:44px; }
+  .task-form input { height:44px; }
+  .mobile-ayra-toggle { display:none !important; }
+  .app-shell.module-app-shell { display:block; }
+  .module-app-shell .sidebar, .module-app-shell .workspace { display:none !important; }
+  .shared-ayra-panel { position:fixed !important; inset:0 !important; z-index:50 !important; width:100% !important; height:100dvh !important; min-height:100dvh !important; border:0 !important; border-radius:0 !important; padding:0 !important; grid-template-rows:40fr 40fr 20fr !important; }
+}
