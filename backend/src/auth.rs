@@ -124,7 +124,7 @@ pub async fn current_admin(state: &AppState, headers: &HeaderMap) -> Option<Auth
 pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<AuthResponse> {
     match current_admin(&state, &headers).await {
         Some(user) => Ok(Json(AuthResponse { authenticated: true, user: Some(user) })),
-        None => Err(error(StatusCode::UNAUTHORIZED, "authentication required")),
+        None => Ok(Json(AuthResponse { authenticated: false, user: None })),
     }
 }
 
