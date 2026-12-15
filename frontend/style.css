@@ -199,7 +199,7 @@ th { color:var(--muted); font-size:10px; letter-spacing:.08em; text-transform:up
 .ayra-avatar[data-state="speaking"] { border-color:var(--indigo); box-shadow:0 0 18px rgba(99,102,241,.30); }
 .ayra-avatar[data-state="working"] { border-color:var(--warning); box-shadow:0 0 18px rgba(251,191,36,.28); }
 .ayra-avatar[data-state="confused"] { border-color:var(--error); box-shadow:0 0 18px rgba(251,113,133,.28); }
-.composer-tools select { max-width:86px; }.ayra-portrait { width:100%; height:230px; display:block; margin:12px 0 10px; border:1px solid rgba(34,211,238,.22); border-radius:14px; background:#070B14; object-fit:cover; object-position:center 28%; box-shadow:0 14px 34px rgba(0,0,0,.22); }
+.composer-tools select { max-width:86px; }.ayra-portrait { width:100%; height:230px; display:block; margin:12px 0 10px; border:1px solid rgba(34,211,238,.22); border-radius:14px; background:#070B14; object-fit:cover; object-position:center 22%; box-shadow:0 14px 34px rgba(0,0,0,.22); }
 @media (min-height:820px) { .ayra-portrait { height:270px; } }
 @media (max-width:1120px) { .ayra-portrait { height:210px; } }
 @media (max-width:899px) { .ayra-portrait { max-width:320px; height:260px; margin-left:auto; margin-right:auto; } }
