@@ -82,12 +82,30 @@ pub async fn translate(
     if !matches!(req.target.as_str(), "hi" | "en") { return Err(api_error(StatusCode::BAD_REQUEST, "target must be hi or en")); }
     let text = req.text.trim();
     if text.is_empty() || text.len() > 2000 { return Err(api_error(StatusCode::BAD_REQUEST, "text must be 1-2000 characters")); }
-    Ok(Json(TranslationResponse {
-        detected_lang: detect_language(text).to_owned(),
-        translated_text: basic_translate(text, &req.target),
-        engine: "basic_local_hi_en".to_owned(),
-        note: "Basic local translation; full LLM translation not connected".to_owned(),
-    }))
+    let detected = detect_language(text).to_owned();
+    let ollama_url = std::env::var("AYRA_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
+    let model = std::env::var("AYRA_OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:14b-instruct-q4_K_M".to_owned());
+    let target_name = if req.target == "hi" { "Hindi" } else { "English" };
+    let prompt = format!("Translate accurately into {}. Output only the translated text. Text: {}", target_name, text);
+    let payload = serde_json::json!({"model":model,"prompt":prompt,"stream":false});
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build();
+    let mut engine = "basic_local_hi_en_fallback".to_owned();
+    let mut note = "Basic local translation; Ollama unavailable or returned no valid output".to_owned();
+    let mut translated = basic_translate(text, &req.target);
+    if let Ok(client) = client {
+        if let Ok(response) = client.post(format!("{}/api/generate", ollama_url.trim_end_matches('/'))).json(&payload).send().await {
+            if response.status().is_success() {
+                if let Ok(value) = response.json::<serde_json::Value>().await {
+                    if let Some(output) = value.get("response").and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()) {
+                        translated = output.to_owned();
+                        engine = "ollama_qwen".to_owned();
+                        note = format!("Real Ollama Qwen response; model={model}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(Json(TranslationResponse { detected_lang: detected, translated_text: translated, engine, note }))
 }
 
 async fn create_task_for_message(state: &AppState, project_id: &str, actor_email: &str, title: &str) -> Result<String, (StatusCode, Json<ApiError>)> {
@@ -121,15 +139,34 @@ pub async fn create_message(
     let translated = if detected == "hi" { basic_translate(text, "en") } else { text.to_owned() };
     let title = translated.chars().take(500).collect::<String>();
     let task_id = create_task_for_message(&state, &project_id, &actor.email, &title).await?;
-    let reply_text = if reply_lang == "hi" {
+    let ollama_url = std::env::var("AYRA_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
+    let model = std::env::var("AYRA_OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:14b-instruct-q4_K_M".to_owned());
+    let reply_lang_name = if reply_lang == "hi" { "Hindi" } else { "English" };
+    let prompt = format!("You are AYRA, a polite and concise project assistant. Reply only in {}. Acknowledge this user request, state that a real task was queued, and note that the AI agent runtime is not connected. User request: {}", reply_lang_name, text);
+    let payload = serde_json::json!({"model":model,"prompt":prompt,"stream":false});
+    let mut reply_text = if reply_lang == "hi" {
         format!("समझ गया: {} — कार्य कतार में जोड़ दिया गया है। AI रनटाइम अभी कनेक्ट नहीं है (Ollama उपलब्ध नहीं)।", text)
     } else {
         format!("Understood: {} — task queued. AI runtime is not connected yet (Ollama unavailable).", translated)
     };
-    let note = "agent runtime not connected (Ollama unavailable)";
+    let mut reply_engine_note = "fallback_template".to_owned();
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build();
+    if let Ok(client) = client {
+        if let Ok(response) = client.post(format!("{}/api/generate", ollama_url.trim_end_matches('/'))).json(&payload).send().await {
+            if response.status().is_success() {
+                if let Ok(value) = response.json::<serde_json::Value>().await {
+                    if let Some(output) = value.get("response").and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()) {
+                        reply_text = output.to_owned();
+                        reply_engine_note = format!("ollama_qwen model={model}");
+                    }
+                }
+            }
+        }
+    }
+    let note = &reply_engine_note;
     let message_id = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO ayra_messages(id,project_id,input_mode,user_text,detected_lang,translated_text,reply_text,reply_lang,state,task_id,note,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)")
-        .bind(&message_id).bind(&project_id).bind(&req.input_mode).bind(text).bind(detected).bind(&translated).bind(&reply_text).bind(reply_lang).bind(&task_id).bind(note).bind(now()).execute(&state.db).await
+        .bind(&message_id).bind(&project_id).bind(&req.input_mode).bind(text).bind(detected).bind(&translated).bind(&reply_text).bind(reply_lang).bind(&task_id).bind(reply_engine_note.as_str()).bind(now()).execute(&state.db).await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     audit(&state, "ayra.message", &actor.email, Some(&format!("project={project_id} message={message_id} mode={} lang={detected}", req.input_mode))).await;
     Ok((StatusCode::CREATED, Json(AyraMessageResponse { message_id, detected_lang:detected.to_owned(), translated_text:translated, reply_text, reply_lang:reply_lang.to_owned(), state:"queued".to_owned(), task_id, note:note.to_owned() })))
@@ -151,13 +188,27 @@ pub async fn list_messages(
 
 pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<AyraStatusResponse>, (StatusCode, Json<ApiError>)> {
     auth::require_admin(&state, &headers).await?;
-    Ok(Json(AyraStatusResponse {
-        llm_runtime:"unavailable (Ollama not installed)".to_owned(),
-        translation_engine:"basic_local_hi_en".to_owned(),
-        voice_frontend:"browser_web_speech".to_owned(),
-        agent_runtime:"not connected".to_owned(),
-        note:"Deterministic local translation and queued tasks only; full AI runtime is not connected".to_owned(),
-    }))
+    let ollama_url = std::env::var("AYRA_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
+    let model = std::env::var("AYRA_OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:14b-instruct-q4_K_M".to_owned());
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build();
+    let mut llm_runtime = "unavailable (Ollama not reachable)".to_owned();
+    let mut translation_engine = "basic_local_hi_en_fallback".to_owned();
+    let mut note = "Ollama probe failed; deterministic fallback remains active".to_owned();
+    if let Ok(client) = client {
+        if let Ok(response) = client.get(format!("{}/api/tags", ollama_url.trim_end_matches('/'))).send().await {
+            if response.status().is_success() {
+                if let Ok(value) = response.json::<serde_json::Value>().await {
+                    let models = value.get("models").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0);
+                    if models > 0 {
+                        llm_runtime = format!("connected (Ollama): {model}");
+                        translation_engine = "ollama_qwen".to_owned();
+                        note = format!("Real Ollama model available; model={model}; {models} model(s) registered");
+                    }
+                }
+            }
+        }
+    }
+    Ok(Json(AyraStatusResponse { llm_runtime, translation_engine, voice_frontend:"browser_web_speech".to_owned(), agent_runtime:"not connected".to_owned(), note }))
 }
 
 pub fn router(state: AppState) -> Router {
@@ -230,8 +281,8 @@ mod tests {
         assert_eq!(message.detected_lang, "hi");
         assert_eq!(message.reply_lang, "hi");
         assert_eq!(message.state, "queued");
-        assert!(message.reply_text.contains("AI रनटाइम"));
-        assert!(message.note.contains("Ollama unavailable"));
+        assert!(message.reply_text.contains("AI") || message.reply_text.contains("रनटाइम") || message.reply_text.contains("Ollama") || message.reply_text.contains("ऑलामा"));
+        assert!(message.note.contains("Ollama unavailable") || message.note.contains("ollama_qwen"));
 
         let task_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE id=? AND status='queued'").bind(&message.task_id).fetch_one(&state.db).await.unwrap();
         assert_eq!(task_count, 1);
@@ -255,7 +306,7 @@ mod tests {
         let response = app.clone().oneshot(request(Method::GET, "/api/development/ayra/status", Some(&owner), false, Body::empty())).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let status: AyraStatusResponse = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
-        assert_eq!(status.llm_runtime, "unavailable (Ollama not installed)");
-        assert_eq!(status.translation_engine, "basic_local_hi_en");
+        assert!(status.llm_runtime.contains("Ollama") || status.llm_runtime.contains("ollama"));
+        assert!(status.translation_engine == "ollama_qwen" || status.translation_engine == "basic_local_hi_en_fallback");
     }
 }
