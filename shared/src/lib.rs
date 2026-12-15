@@ -39,6 +39,20 @@ pub struct UserEntry { pub id: String, pub email: String, pub role: String, pub 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateUserRequest { pub email: String, pub password: String, pub role: String, pub tenant_id: Option<String> }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DevelopmentProjectEntry { pub id: String, pub name: String, pub status: String, pub created_at: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateDevelopmentProjectRequest { pub name: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DevelopmentFileEntry { pub id: String, pub filename: String, pub mime: Option<String>, pub size_bytes: i64, pub sha256: String, pub created_at: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UploadedFileMetadata { pub id: String, pub filename: String, pub mime: Option<String>, pub size_bytes: i64, pub sha256: String, pub created_at: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DevelopmentFileContentResponse { pub id: String, pub filename: String, pub mime: Option<String>, pub size_bytes: i64, pub sha256: String, pub offset: u64, pub bytes_read: usize, pub eof: bool, pub encoding: String, pub preview: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateDevelopmentTaskRequest { pub title: String, pub description: Option<String> }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DevelopmentTaskEntry { pub id: String, pub project_id: String, pub title: String, pub description: Option<String>, pub status: String, pub note: Option<String>, pub created_at: String, pub updated_at: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CsrfResponse { pub csrf_token: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApiError { pub error: String }

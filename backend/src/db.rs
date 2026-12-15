@@ -54,7 +54,27 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         created_at TEXT NOT NULL, FOREIGN KEY(tenant_id) REFERENCES tenants(id) ON DELETE SET NULL
     );
     CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id);
-    CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);"#).execute(db).await?;
+    CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
+    CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_email TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_owner_name ON projects(owner_email,name);
+    CREATE TABLE IF NOT EXISTS uploaded_files (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, filename TEXT NOT NULL,
+        mime TEXT, size_bytes INTEGER NOT NULL, sha256 TEXT NOT NULL,
+        storage_path TEXT NOT NULL, uploaded_by TEXT NOT NULL, created_at TEXT NOT NULL,
+        FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_uploaded_files_project ON uploaded_files(project_id);
+    CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
+        description TEXT, status TEXT NOT NULL DEFAULT 'queued', note TEXT,
+        created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
+    CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);"#).execute(db).await?;
 
     add_column_if_missing(db, "boss_approvals", "description", "TEXT NOT NULL DEFAULT ''").await?;
     add_column_if_missing(db, "boss_approvals", "requested_by", "TEXT NOT NULL DEFAULT 'unknown'").await?;
