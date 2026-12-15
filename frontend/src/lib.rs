@@ -193,7 +193,33 @@ fn StatusCard(title: &'static str, entry: impl Fn() -> Option<CeoRegistryEntry> 
 
 #[component] fn Placeholder(path:String)->impl IntoView{let label=match path.as_str(){"/development"=>"Development #3", "/factory"=>"Factory", "/marketplace"=>"Marketplace", "/reseller"=>"Reseller", "/franchise"=>"Franchise", "/client"=>"Client", "/leads"=>"Leads", "/support"=>"Support", "/settings"=>"Settings", _=>"Module"};view!{<div class="page"><div class="placeholder"><span class="eyebrow">"HONEST PLACEHOLDER"</span><h2>{label}</h2><p>"This module is not implemented yet. No sample data or fake status is shown."</p></div></div>}}
 
-#[component] fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{let path=route();let role=actor.role.clone();let allowed=role=="super_admin" || (role=="boss" && path=="/boss");if !allowed { return view!{<main class="auth-page"><section class="auth-card"><span class="eyebrow">"403 FORBIDDEN"</span><h1>"Access denied"</h1><p>"Your role does not have access to this route."</p></section></main>}.into_any(); } view!{<div class="app-shell"><Sidebar role=role.clone()/><section class="workspace"><Topbar role=role/><main class="dashboard-content">{match path.as_str(){"/"=>view!{<Overview/>}.into_any(),"/boss"=>view!{<BossPage csrf/>}.into_any(),"/ceo"=>view!{<CeoPage csrf/>}.into_any(),"/super-admin/tenants"=>view!{<TenantsPage csrf/>}.into_any(),"/development"=>view!{<DevelopmentPage csrf/>}.into_any(),_=>view!{<Placeholder path=path/>}.into_any()}}</main></section></div>}.into_any()}
+#[component]
+fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{
+    let path=route();
+    let role=actor.role.clone();
+    let allowed=role=="super_admin" || (role=="boss" && path=="/boss");
+    if !allowed {
+        return view!{<main class="auth-page"><section class="auth-card"><span class="eyebrow">"403 FORBIDDEN"</span><h1>"Access denied"</h1><p>"Your role does not have access to this route."</p></section></main>}.into_any();
+    }
+    if path=="/development" {
+        return view!{<DevelopmentPage csrf/>}.into_any();
+    }
+    view!{
+        <div class="app-shell">
+            <Sidebar role=role.clone()/>
+            <section class="workspace">
+                <Topbar role=role/>
+                <main class="dashboard-content">{match path.as_str(){
+                    "/"=>view!{<Overview/>}.into_any(),
+                    "/boss"=>view!{<BossPage csrf/>}.into_any(),
+                    "/ceo"=>view!{<CeoPage csrf/>}.into_any(),
+                    "/super-admin/tenants"=>view!{<TenantsPage csrf/>}.into_any(),
+                    _=>view!{<Placeholder path=path/>}.into_any()
+                }}</main>
+            </section>
+        </div>
+    }.into_any()
+}
 
 #[component]
 pub fn App() -> impl IntoView {
