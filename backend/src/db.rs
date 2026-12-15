@@ -6,6 +6,15 @@ pub async fn connect(path: &str) -> Result<SqlitePool, sqlx::Error> {
     SqlitePoolOptions::new().max_connections(5).connect_with(options).await
 }
 
+async fn add_column_if_missing(db: &SqlitePool, table: &str, column: &str, definition: &str) -> Result<(), sqlx::Error> {
+    let exists: bool = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?")
+        .bind(table).bind(column).fetch_one(db).await? > 0;
+    if !exists {
+        sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}")).execute(db).await?;
+    }
+    Ok(())
+}
+
 pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(r#"CREATE TABLE IF NOT EXISTS super_admins (
         id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
@@ -13,7 +22,7 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     );
     CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY, admin_id TEXT NOT NULL, expires_at TEXT NOT NULL,
-        created_at TEXT NOT NULL, FOREIGN KEY(admin_id) REFERENCES super_admins(id) ON DELETE CASCADE
+        created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_sessions_admin ON sessions(admin_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
@@ -28,6 +37,29 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     );
     CREATE TABLE IF NOT EXISTS system_settings (
         key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
-    );"#).execute(db).await?;
+    );
+    CREATE TABLE IF NOT EXISTS ceo_registry (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, provider TEXT NOT NULL,
+        status TEXT NOT NULL, last_checked_at TEXT, notes TEXT, created_at TEXT NOT NULL,
+        UNIQUE(kind, name, provider)
+    );
+    CREATE INDEX IF NOT EXISTS idx_ceo_registry_kind ON ceo_registry(kind);
+    CREATE TABLE IF NOT EXISTS tenants (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL,
+        owner_email TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, role TEXT NOT NULL,
+        tenant_id TEXT, password_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL, FOREIGN KEY(tenant_id) REFERENCES tenants(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id);
+    CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);"#).execute(db).await?;
+
+    add_column_if_missing(db, "boss_approvals", "description", "TEXT NOT NULL DEFAULT ''").await?;
+    add_column_if_missing(db, "boss_approvals", "requested_by", "TEXT NOT NULL DEFAULT 'unknown'").await?;
+    add_column_if_missing(db, "boss_approvals", "payload_json", "TEXT NOT NULL DEFAULT '{}'").await?;
+    add_column_if_missing(db, "boss_approvals", "decision_reason", "TEXT").await?;
+    add_column_if_missing(db, "sessions", "actor_kind", "TEXT NOT NULL DEFAULT 'super_admin'").await?;
     Ok(())
 }

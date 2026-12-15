@@ -17,9 +17,27 @@ pub struct OverviewResponse { pub system_health: String, pub database_health: St
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuditLogEntry { pub id: String, pub action: String, pub actor_email: Option<String>, pub result: String, pub created_at: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ApprovalEntry { pub id: String, pub title: String, pub status: String, pub created_at: String }
+pub struct ApprovalEntry { pub id: String, pub title: String, pub description: String, pub requested_by: String, pub payload_json: String, pub status: String, pub decision_reason: Option<String>, pub decided_by: Option<String>, pub created_at: String, pub decided_at: Option<String> }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DecisionRequest { pub decision: String }
+pub struct CreateApprovalRequest { pub title: String, pub description: String, pub payload_json: serde_json::Value }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DecisionRequest { pub decision: String, pub reason: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CeoRegistryEntry { pub id: String, pub kind: String, pub name: String, pub provider: String, pub status: String, pub last_checked_at: Option<String>, pub notes: Option<String> }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CeoRegistryRequest { pub kind: String, pub name: String, pub provider: String, pub status: String, pub notes: Option<String> }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CeoOverviewResponse { pub database_health: String, pub backend_health: String, pub ollama: CeoRegistryEntry, pub openhands: CeoRegistryEntry, pub agent_zero: CeoRegistryEntry, pub browser: CeoRegistryEntry, pub registry_counts: RegistryCounts }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegistryCounts { pub models: i64, pub agents: i64, pub tools: i64 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TenantEntry { pub id: String, pub name: String, pub tenant_type: String, pub owner_email: String, pub status: String, pub created_at: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateTenantRequest { pub name: String, pub tenant_type: String, pub owner_email: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserEntry { pub id: String, pub email: String, pub role: String, pub tenant_id: Option<String>, pub status: String, pub created_at: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateUserRequest { pub email: String, pub password: String, pub role: String, pub tenant_id: Option<String> }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CsrfResponse { pub csrf_token: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]

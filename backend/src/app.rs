@@ -1,20 +1,26 @@
 use crate::{auth, state::AppState};
-use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::{get, post}, Json, Router};
-use ayraai_shared::{ApiError, ApprovalEntry, AuditLogEntry, DecisionRequest, HealthResponse, OverviewResponse, SetupStatus};
+use argon2::{Argon2, PasswordHasher};
+use argon2::password_hash::{rand_core::OsRng, SaltString};
+use axum::{extract::{Path, Query, State}, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::{get, post}, Json, Router};
+use ayraai_shared::{ApiError, ApprovalEntry, AuditLogEntry, CeoOverviewResponse, CeoRegistryEntry, CeoRegistryRequest, CreateApprovalRequest, CreateTenantRequest, CreateUserRequest, DecisionRequest, HealthResponse, OverviewResponse, RegistryCounts, SetupStatus, TenantEntry, UserEntry};
 use chrono::Utc;
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use sqlx::Row;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
-fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<ApiError>) {
-    (status, Json(ApiError { error: message.to_owned() }))
+fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<ApiError>) { (status, Json(ApiError { error: message.to_owned() })) }
+fn now() -> String { Utc::now().to_rfc3339() }
+async fn audit(state: &AppState, action: &str, actor: Option<&str>, result: &str, details: Option<&str>) {
+    let _ = sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(Uuid::new_v4().to_string()).bind(action).bind(actor).bind(result).bind(details).bind(now()).execute(&state.db).await;
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let db = match sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&state.db).await { Ok(_) => "healthy", Err(_) => "unavailable" };
     let status = if db == "healthy" { "healthy" } else { "degraded" };
-    (if db == "healthy" { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, Json(HealthResponse { status: status.to_owned(), db: db.to_owned(), version: env!("CARGO_PKG_VERSION").to_owned(), time: Utc::now().to_rfc3339() }))
+    (if db == "healthy" { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, Json(HealthResponse { status: status.to_owned(), db: db.to_owned(), version: env!("CARGO_PKG_VERSION").to_owned(), time: now() }))
 }
 
 async fn setup_status(State(state): State<AppState>) -> Result<Json<SetupStatus>, (StatusCode, Json<ApiError>)> {
@@ -36,45 +42,172 @@ async fn audit_logs(State(state): State<AppState>, headers: HeaderMap) -> Result
     Ok(Json(rows.into_iter().map(|r| AuditLogEntry { id: r.get("id"), action: r.get("action"), actor_email: r.get("actor_email"), result: r.get("result"), created_at: r.get("created_at") }).collect()))
 }
 
-async fn approvals(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<ApprovalEntry>>, (StatusCode, Json<ApiError>)> {
-    auth::require_admin(&state, &headers).await?;
-    let rows = sqlx::query("SELECT id,title,status,created_at FROM boss_approvals ORDER BY created_at DESC LIMIT 100").fetch_all(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    Ok(Json(rows.into_iter().map(|r| ApprovalEntry { id: r.get("id"), title: r.get("title"), status: r.get("status"), created_at: r.get("created_at") }).collect()))
+fn approval_from_row(r: sqlx::sqlite::SqliteRow) -> ApprovalEntry {
+    ApprovalEntry { id:r.get("id"), title:r.get("title"), description:r.get("description"), requested_by:r.get("requested_by"), payload_json:r.get("payload_json"), status:r.get("status"), decision_reason:r.get("decision_reason"), decided_by:r.get("decided_by"), created_at:r.get("created_at"), decided_at:r.get("decided_at") }
+}
+
+#[derive(Deserialize)] struct ApprovalFilter { status: Option<String> }
+
+async fn boss_approvals(State(state): State<AppState>, headers: HeaderMap, Query(filter): Query<ApprovalFilter>) -> Result<Json<Vec<ApprovalEntry>>, (StatusCode, Json<ApiError>)> {
+    auth::require_roles(&state, &headers, &["super_admin", "boss"]).await?;
+    let sql = if filter.status.as_deref().is_some_and(|v| matches!(v,"pending"|"approved"|"rejected")) {
+        "SELECT * FROM boss_approvals WHERE status=? ORDER BY created_at DESC LIMIT 100"
+    } else { "SELECT * FROM boss_approvals ORDER BY created_at DESC LIMIT 100" };
+    let rows = if let Some(status) = filter.status.filter(|v| matches!(v.as_str(),"pending"|"approved"|"rejected")) {
+        sqlx::query(sql).bind(status).fetch_all(&state.db).await
+    } else { sqlx::query(sql).fetch_all(&state.db).await };
+    let rows = rows.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    Ok(Json(rows.into_iter().map(approval_from_row).collect()))
+}
+
+async fn create_approval(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateApprovalRequest>) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let actor = auth::require_roles(&state, &headers, &["super_admin", "boss"]).await?;
+    if !auth::validate_csrf(&headers) { return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token")); }
+    if req.title.trim().is_empty() || req.description.trim().is_empty() { return Err(api_error(StatusCode::BAD_REQUEST, "title and description are required")); }
+    let id = Uuid::new_v4().to_string();
+    let payload = serde_json::to_string(&req.payload_json).map_err(|_| api_error(StatusCode::BAD_REQUEST, "payload_json must be valid JSON"))?;
+    sqlx::query("INSERT INTO boss_approvals(id,title,description,requested_by,payload_json,status,created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)")
+        .bind(&id).bind(req.title.trim()).bind(req.description.trim()).bind(&actor.email).bind(payload).bind(now()).execute(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    audit(&state, "approval.created", Some(&actor.email), "success", Some(&id)).await;
+    Ok((StatusCode::CREATED, Json(json!({"id":id,"status":"pending"}))))
 }
 
 async fn approval_decision(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<DecisionRequest>) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
-    let admin = auth::require_admin(&state, &headers).await?;
+    let actor = auth::require_roles(&state, &headers, &["super_admin", "boss"]).await?;
     if !auth::validate_csrf(&headers) { return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token")); }
     if !matches!(req.decision.as_str(), "approved" | "rejected") { return Err(api_error(StatusCode::BAD_REQUEST, "decision must be approved or rejected")); }
-    let result = sqlx::query("UPDATE boss_approvals SET status=?, decided_by=?, decided_at=? WHERE id=? AND status='pending'").bind(&req.decision).bind(&admin.email).bind(Utc::now().to_rfc3339()).bind(&id).execute(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    if req.reason.trim().len() < 3 { return Err(api_error(StatusCode::BAD_REQUEST, "decision reason is required")); }
+    let result = sqlx::query("UPDATE boss_approvals SET status=?,decision_reason=?,decided_by=?,decided_at=? WHERE id=? AND status='pending'")
+        .bind(&req.decision).bind(req.reason.trim()).bind(&actor.email).bind(now()).bind(&id).execute(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     if result.rows_affected() == 0 { return Err(api_error(StatusCode::NOT_FOUND, "pending approval not found")); }
-    let _ = sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES (?, ?, ?, ?, ?, ?)").bind(Uuid::new_v4().to_string()).bind("approval.decision").bind(&admin.email).bind("success").bind(format!("approval={} decision={}", id, req.decision)).bind(Utc::now().to_rfc3339()).execute(&state.db).await;
-    Ok((StatusCode::OK, Json(json!({"status": "updated"}))))
+    audit(&state, "approval.decision", Some(&actor.email), "success", Some(&format!("approval={} decision={}",id,req.decision))).await;
+    Ok((StatusCode::OK, Json(json!({"status":"updated"}))))
 }
 
-async fn not_implemented() -> impl IntoResponse {
-    (StatusCode::NOT_IMPLEMENTED, Json(json!({"status":"not implemented yet"})))
+async fn upsert_registry(state: &AppState, kind: &str, name: &str, provider: &str, status: &str, notes: Option<&str>) -> Result<(), sqlx::Error> {
+    let id = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO ceo_registry(id,kind,name,provider,status,last_checked_at,notes,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(kind,name,provider) DO UPDATE SET status=excluded.status,last_checked_at=excluded.last_checked_at,notes=excluded.notes")
+        .bind(id).bind(kind).bind(name).bind(provider).bind(status).bind(now()).bind(notes).bind(now()).execute(&state.db).await?;
+    Ok(())
 }
+
+async fn probe_http(url: Option<String>) -> (&'static str, Option<String>) {
+    let Some(url) = url.filter(|v| !v.trim().is_empty()) else { return ("not_configured", None); };
+    let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(3)).build() else { return ("unavailable", None); };
+    match client.get(url).send().await { Ok(r) if r.status().is_success() => ("connected", None), Ok(r) => ("unavailable", Some(format!("HTTP {}", r.status()))), Err(_) => ("unavailable", None) }
+}
+
+async fn registry_entry(state: &AppState, kind: &str, name: &str) -> Result<CeoRegistryEntry, (StatusCode, Json<ApiError>)> {
+    let row = sqlx::query("SELECT id,kind,name,provider,status,last_checked_at,notes FROM ceo_registry WHERE kind=? AND name=? LIMIT 1")
+        .bind(kind).bind(name).fetch_one(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "registry unavailable"))?;
+    Ok(CeoRegistryEntry { id:row.get("id"), kind:row.get("kind"), name:row.get("name"), provider:row.get("provider"), status:row.get("status"), last_checked_at:row.get("last_checked_at"), notes:row.get("notes") })
+}
+
+async fn refresh_ceo(state: &AppState) -> Result<(), (StatusCode, Json<ApiError>)> {
+    let ollama_url = std::env::var("AYRAAI_OLLAMA_URL").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "http://127.0.0.1:11434".to_owned());
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(4)).build().map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR,"runtime checker unavailable"))?;
+    let (ollama_status, ollama_notes) = match client.get(format!("{}/api/tags",ollama_url.trim_end_matches('/'))).send().await {
+        Ok(r) if r.status().is_success() => {
+            match r.json::<Value>().await {
+                Ok(v) => {
+                    if let Some(models) = v.get("models").and_then(|x| x.as_array()) {
+                        for model in models {
+                            let name = model.get("name").and_then(|x| x.as_str()).unwrap_or("unknown");
+                            upsert_registry(state,"model",name,"ollama","connected",None).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR,"registry unavailable"))?;
+                        }
+                    }
+                    ("connected", None)
+                }, Err(_) => ("unavailable", Some("invalid Ollama response".to_owned()))
+            }
+        }, Ok(r) => ("unavailable", Some(format!("HTTP {}",r.status()))), Err(_) => ("unavailable", None)
+    };
+    upsert_registry(state,"tool","Ollama","ollama",ollama_status,ollama_notes.as_deref()).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR,"registry unavailable"))?;
+    let (oh_status,oh_notes)=probe_http(std::env::var("AYRAAI_OPENHANDS_URL").ok()).await;
+    upsert_registry(state,"tool","OpenHands","openhands",oh_status,oh_notes.as_deref()).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR,"registry unavailable"))?;
+    let (az_status,az_notes)=probe_http(std::env::var("AYRAAI_AGENT_ZERO_URL").ok()).await;
+    upsert_registry(state,"agent","Agent Zero","agent-zero",az_status,az_notes.as_deref()).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR,"registry unavailable"))?;
+    let (browser_status,browser_notes)=probe_http(std::env::var("AYRAAI_BROWSER_URL").ok()).await;
+    upsert_registry(state,"tool","Browser","browser",browser_status,browser_notes.as_deref()).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR,"registry unavailable"))?;
+    Ok(())
+}
+
+async fn ceo_overview(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<CeoOverviewResponse>, (StatusCode, Json<ApiError>)> {
+    auth::require_admin(&state,&headers).await?;
+    refresh_ceo(&state).await?;
+    let db = if sqlx::query_scalar::<_,i64>("SELECT 1").fetch_one(&state.db).await.is_ok() { "healthy" } else { "unavailable" };
+    let models=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM ceo_registry WHERE kind='model'").fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+    let agents=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM ceo_registry WHERE kind='agent'").fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+    let tools=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM ceo_registry WHERE kind='tool'").fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+    Ok(Json(CeoOverviewResponse { database_health:db.to_owned(), backend_health:"healthy".to_owned(), ollama:registry_entry(&state,"tool","Ollama").await?, openhands:registry_entry(&state,"tool","OpenHands").await?, agent_zero:registry_entry(&state,"agent","Agent Zero").await?, browser:registry_entry(&state,"tool","Browser").await?, registry_counts:RegistryCounts{models,agents,tools} }))
+}
+
+async fn ceo_refresh(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<CeoOverviewResponse>, (StatusCode, Json<ApiError>)> {
+    let actor=auth::require_admin(&state,&headers).await?;
+    if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}
+    refresh_ceo(&state).await?;
+    audit(&state,"ceo.refresh_checks",Some(&actor.email),"success",None).await;
+    ceo_overview(State(state),headers).await
+}
+
+async fn ceo_registry(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<CeoRegistryEntry>>, (StatusCode, Json<ApiError>)> {
+    auth::require_admin(&state,&headers).await?;
+    let rows=sqlx::query("SELECT id,kind,name,provider,status,last_checked_at,notes FROM ceo_registry ORDER BY kind,name").fetch_all(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+    Ok(Json(rows.into_iter().map(|r|CeoRegistryEntry{id:r.get("id"),kind:r.get("kind"),name:r.get("name"),provider:r.get("provider"),status:r.get("status"),last_checked_at:r.get("last_checked_at"),notes:r.get("notes")}).collect()))
+}
+
+async fn ceo_registry_upsert(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CeoRegistryRequest>) -> Result<impl IntoResponse,(StatusCode,Json<ApiError>)> {
+    let actor=auth::require_admin(&state,&headers).await?;
+    if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}
+    if !matches!(req.kind.as_str(),"model"|"agent"|"tool") || !matches!(req.status.as_str(),"connected"|"unavailable"|"not_configured") {return Err(api_error(StatusCode::BAD_REQUEST,"invalid registry kind or status"));}
+    upsert_registry(&state,&req.kind,&req.name,&req.provider,&req.status,req.notes.as_deref()).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+    audit(&state,"ceo.registry_upsert",Some(&actor.email),"success",Some(&format!("kind={} name={}",req.kind,req.name))).await;
+    Ok((StatusCode::OK,Json(json!({"status":"updated"}))))
+}
+
+async fn tenants(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<TenantEntry>>,(StatusCode,Json<ApiError>)> {
+    auth::require_admin(&state,&headers).await?;
+    let rows=sqlx::query("SELECT id,name,type,owner_email,status,created_at FROM tenants ORDER BY created_at DESC").fetch_all(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+    Ok(Json(rows.into_iter().map(|r|TenantEntry{id:r.get("id"),name:r.get("name"),tenant_type:r.get("type"),owner_email:r.get("owner_email"),status:r.get("status"),created_at:r.get("created_at")}).collect()))
+}
+
+async fn create_tenant(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateTenantRequest>) -> Result<impl IntoResponse,(StatusCode,Json<ApiError>)> {
+    let actor=auth::require_admin(&state,&headers).await?;
+    if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}
+    if req.name.trim().is_empty() || !matches!(req.tenant_type.as_str(),"reseller"|"franchise"|"client") || !req.owner_email.contains('@') {return Err(api_error(StatusCode::BAD_REQUEST,"valid name, type and owner email required"));}
+    let id=Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO tenants(id,name,type,owner_email,status,created_at) VALUES (?, ?, ?, ?, 'active', ?)").bind(&id).bind(req.name.trim()).bind(&req.tenant_type).bind(req.owner_email.trim().to_lowercase()).bind(now()).execute(&state.db).await.map_err(|_|api_error(StatusCode::CONFLICT,"tenant already exists"))?;
+    audit(&state,"tenant.created",Some(&actor.email),"success",Some(&format!("tenant={} type={}",id,req.tenant_type))).await;
+    Ok((StatusCode::CREATED,Json(json!({"id":id,"status":"active"}))))
+}
+
+async fn users(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<UserEntry>>,(StatusCode,Json<ApiError>)> {
+    auth::require_admin(&state,&headers).await?;
+    let rows=sqlx::query("SELECT id,email,role,tenant_id,status,created_at FROM users ORDER BY created_at DESC").fetch_all(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+    Ok(Json(rows.into_iter().map(|r|UserEntry{id:r.get("id"),email:r.get("email"),role:r.get("role"),tenant_id:r.get("tenant_id"),status:r.get("status"),created_at:r.get("created_at")}).collect()))
+}
+
+async fn create_user(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateUserRequest>) -> Result<impl IntoResponse,(StatusCode,Json<ApiError>)> {
+    let actor=auth::require_admin(&state,&headers).await?;
+    if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}
+    if !req.email.contains('@') || req.password.len()<12 || !matches!(req.role.as_str(),"boss"|"reseller"|"franchise"|"client") {return Err(api_error(StatusCode::BAD_REQUEST,"valid email, 12+ character password and permitted role required"));}
+    if let Some(tenant_id)=&req.tenant_id { let exists:bool=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM tenants WHERE id=?").bind(tenant_id).fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?>0; if !exists{return Err(api_error(StatusCode::BAD_REQUEST,"tenant not found"));}}
+    let salt=SaltString::generate(&mut OsRng); let hash=Argon2::default().hash_password(req.password.as_bytes(),&salt).map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"password hashing failed"))?.to_string();
+    let id=Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users(id,email,role,tenant_id,password_hash,status,created_at) VALUES (?, ?, ?, ?, ?, 'active', ?)").bind(&id).bind(req.email.trim().to_lowercase()).bind(&req.role).bind(&req.tenant_id).bind(hash).bind(now()).execute(&state.db).await.map_err(|_|api_error(StatusCode::CONFLICT,"user already exists"))?;
+    audit(&state,"user.created",Some(&actor.email),"success",Some(&format!("user={} role={}",id,req.role))).await;
+    Ok((StatusCode::CREATED,Json(json!({"id":id,"status":"active"}))))
+}
+
+async fn not_implemented() -> impl IntoResponse {(StatusCode::NOT_IMPLEMENTED,Json(json!({"status":"not implemented yet"})))}
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/api/health", get(health))
-        .route("/api/auth/status", get(setup_status))
-        .route("/api/auth/csrf", get(auth::csrf_with_cookie))
-        .route("/api/auth/setup", post(auth::setup))
-        .route("/api/auth/login", post(auth::login))
-        .route("/api/auth/logout", post(auth::logout))
-        .route("/api/auth/me", get(auth::me))
-        .route("/api/super-admin/overview", get(overview))
-        .route("/api/super-admin/audit-logs", get(audit_logs))
-        .route("/api/super-admin/approvals", get(approvals))
-        .route("/api/super-admin/approvals/{id}/decision", post(approval_decision))
-        .route("/api/ceo", get(not_implemented))
-        .route("/api/development", get(not_implemented))
-        .route("/api/factory", get(not_implemented))
-        .route("/api/marketplace", get(not_implemented))
-        .route("/api/leads", get(not_implemented))
-        .route("/api/support", get(not_implemented))
-        .with_state(state)
-        .layer(TraceLayer::new_for_http())
+        .route("/api/health",get(health)).route("/api/auth/status",get(setup_status)).route("/api/auth/csrf",get(auth::csrf_with_cookie)).route("/api/auth/setup",post(auth::setup)).route("/api/auth/login",post(auth::login)).route("/api/auth/logout",post(auth::logout)).route("/api/auth/me",get(auth::me))
+        .route("/api/super-admin/overview",get(overview)).route("/api/super-admin/audit-logs",get(audit_logs))
+        .route("/api/boss/approvals",get(boss_approvals).post(create_approval)).route("/api/boss/approvals/{id}/decision",post(approval_decision))
+        .route("/api/super-admin/approvals",get(boss_approvals))
+        .route("/api/ceo/overview",get(ceo_overview)).route("/api/ceo/refresh-checks",post(ceo_refresh)).route("/api/ceo/registry",get(ceo_registry).post(ceo_registry_upsert))
+        .route("/api/super-admin/tenants",get(tenants).post(create_tenant)).route("/api/super-admin/users",get(users).post(create_user))
+        .route("/api/ceo",get(not_implemented)).route("/api/development",get(not_implemented)).route("/api/factory",get(not_implemented)).route("/api/marketplace",get(not_implemented)).route("/api/leads",get(not_implemented)).route("/api/support",get(not_implemented))
+        .with_state(state).layer(TraceLayer::new_for_http())
 }
