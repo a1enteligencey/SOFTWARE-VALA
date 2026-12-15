@@ -282,3 +282,40 @@ th { color:var(--muted); font-size:10px; letter-spacing:.08em; text-transform:up
   .module-app-shell .sidebar, .module-app-shell .workspace { display:none !important; }
   .shared-ayra-panel { position:fixed !important; inset:0 !important; z-index:50 !important; width:100% !important; height:100dvh !important; min-height:100dvh !important; border:0 !important; border-radius:0 !important; padding:0 !important; grid-template-rows:40fr 40fr 20fr !important; }
 }
+
+
+/* Shared AYRA panel: agent, action row, output, VS Code-style composer */
+.shared-ayra-panel,.ayra-panel { display:grid; grid-template-rows:minmax(260px,55%) 44px minmax(90px,1fr) 190px; height:calc(100vh - 72px); }
+.ayra-panel-top,.shared-ayra-top { min-height:0; display:flex; flex-direction:column; padding:10px 12px 8px; }
+.ayra-header,.shared-ayra-identity { min-height:42px; }
+.ayra-panel-top .ayra-avatar-video,.shared-ayra-top .ayra-avatar-video { flex:1; width:100%; height:auto; max-height:none; margin:6px 0 0; border-radius:16px; }
+.ayra-action-row { min-height:44px; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; align-items:center; padding:4px 10px; border-bottom:1px solid rgba(255,255,255,.06); }
+.ayra-action-row button { height:36px; display:flex; align-items:center; justify-content:center; gap:6px; border:1px solid var(--border); border-radius:9px; background:var(--card); color:var(--text); }
+.ayra-action-row button:hover { background:var(--hover); border-color:rgba(34,211,238,.35); }
+.ayra-action-row button span { font-size:14px; }
+.ayra-action-row button small { font-size:10px; color:var(--subtext); }
+.shared-ayra-output,.ayra-panel-output { min-height:90px; overflow:auto; }
+.ayra-composer-card { display:flex; flex-direction:column; gap:7px; margin:8px 10px 10px; border:1px solid var(--border); border-radius:14px; background:rgba(21,31,51,.92); overflow:hidden; }
+.ayra-context-bar { min-height:38px; display:flex; align-items:center; gap:7px; padding:6px 8px; border-bottom:1px solid rgba(255,255,255,.06); }
+.ayra-context-bar button { width:28px; height:28px; flex:0 0 28px; border:1px solid var(--border); border-radius:8px; background:var(--card); color:var(--subtext); }
+.ayra-context-bar strong { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--subtext); font-size:9px; }
+.ayra-context-bar select { width:78px; height:28px; flex:0 0 78px; font-size:9px; }
+.ayra-composer-input { flex:1; min-height:54px; width:calc(100% - 12px); margin:0 6px; resize:none; border:0; border-radius:8px; background:transparent; color:var(--text); padding:8px; font-size:12px; }
+.ayra-composer-toolbar { min-height:44px; display:grid; grid-template-columns:repeat(5,36px) minmax(52px,1fr); gap:5px; align-items:center; padding:5px 6px; }
+.ayra-composer-toolbar button { min-width:36px; height:36px; display:grid; place-items:center; border:1px solid transparent; border-radius:8px; background:transparent; color:var(--subtext); }
+.ayra-composer-toolbar button:hover { background:var(--hover); color:var(--text); }
+.ayra-composer-toolbar .send-button { justify-self:end; min-width:58px; border-color:rgba(34,211,238,.28); background:rgba(34,211,238,.10); color:var(--cyan); }
+@media (max-width:899px) {
+  .development-workspace { display:block !important; height:100dvh; min-height:100dvh; }
+  .development-sidebar,.development-center,.development-mobile-nav-toggle,.mobile-ayra-toggle { display:none !important; }
+  .shared-ayra-panel,.ayra-panel { position:fixed !important; inset:0 !important; z-index:50; width:100% !important; height:100dvh !important; min-height:100dvh; grid-template-rows:minmax(260px,55%) 44px minmax(90px,1fr) 190px; border:0; border-radius:0; }
+  .ayra-panel-top,.shared-ayra-top { padding:8px 10px 6px; }
+  .ayra-action-row { padding:4px 8px; }
+  .ayra-action-row button small { font-size:9px; }
+  .ayra-composer-card { margin:6px 8px 8px; }
+  .ayra-composer-toolbar { grid-template-columns:repeat(5,44px) minmax(52px,1fr); }
+  .ayra-composer-toolbar button { min-width:44px; height:44px; }
+  .ayra-context-bar strong { font-size:8px; }
+  .app-shell.module-app-shell { display:block; }
+  .module-app-shell .sidebar,.module-app-shell .workspace { display:none !important; }
+}
