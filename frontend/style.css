@@ -258,3 +258,4 @@ th { color:var(--muted); font-size:10px; letter-spacing:.08em; text-transform:up
   .topbar { padding-left:64px; }
 }
 @media (prefers-reduced-motion: reduce) { .shared-ayra-panel,.ayra-panel,.module-app-shell .sidebar { transition:none; } }
+@media (max-width:899px) { .development-mobile-nav-toggle { display:grid !important; position:fixed; z-index:45; left:12px; bottom:18px; width:44px; height:44px; place-items:center; border:1px solid var(--border); border-radius:12px; background:var(--card); color:var(--text); } .development-workspace { display:block; overflow:hidden; } .development-sidebar { position:fixed; z-index:40; left:-280px; top:0; bottom:0; width:260px; min-height:100vh; border-right:1px solid var(--border); transition:transform .22s ease; box-shadow:18px 0 50px rgba(0,0,0,.38); } .development-workspace.sidebar-open .development-sidebar { left:0; } .development-center { min-height:calc(100vh - 72px); } }
