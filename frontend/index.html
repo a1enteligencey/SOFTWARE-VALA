@@ -14,21 +14,58 @@
 </head>
 <body><script>
 (function(){
+  var motion=window.matchMedia('(prefers-reduced-motion: reduce)');
+  var blinkTimers=new WeakMap();
+  var avatarStages=new Set();
+  function clearBlink(stage){
+    var timer=blinkTimers.get(stage);
+    if(timer){clearTimeout(timer);blinkTimers.delete(stage);}
+    stage.classList.remove('is-blinking');
+  }
+  function scheduleBlink(stage){
+    if(motion.matches || document.hidden){clearBlink(stage);return;}
+    if(blinkTimers.has(stage))return;
+    var timer=setTimeout(function(){
+      blinkTimers.delete(stage);
+      if(motion.matches || document.hidden)return;
+      stage.classList.add('is-blinking');
+      setTimeout(function(){stage.classList.remove('is-blinking');},120);
+      scheduleBlink(stage);
+    },3000+Math.random()*4000);
+    blinkTimers.set(stage,timer);
+  }
+  function syncAvatarMotion(){
+    document.querySelectorAll('.ayra-avatar-stage').forEach(function(stage){
+      avatarStages.add(stage);
+    });
+    avatarStages.forEach(function(stage){
+      if(!document.documentElement.contains(stage)){
+        clearBlink(stage);
+        avatarStages.delete(stage);
+      }else if(motion.matches || document.hidden){
+        clearBlink(stage);
+      }else{
+        scheduleBlink(stage);
+      }
+    });
+  }
   function syncAyraVideos(){
-    var reduce=window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var reduce=motion.matches;
     var hidden=document.hidden;
     document.querySelectorAll('video.ayra-avatar-video').forEach(function(v){
+      if(v.dataset.staticAvatar==='true'){v.pause();return;}
       if(reduce || hidden){v.pause();}else if(v.paused){var p=v.play();if(p&&p.catch)p.catch(function(){});}
     });
   }
-  document.addEventListener('visibilitychange',syncAyraVideos);
-  window.matchMedia('(prefers-reduced-motion: reduce)').addEventListener && window.matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change',syncAyraVideos);
+  function syncMotion(){syncAyraVideos();syncAvatarMotion();}
+  document.addEventListener('visibilitychange',syncMotion);
+  motion.addEventListener && motion.addEventListener('change',syncMotion);
   if('IntersectionObserver' in window){
     var observer=new IntersectionObserver(function(entries){entries.forEach(function(entry){var v=entry.target;if(entry.isIntersecting){syncAyraVideos();}else{v.pause();}});},{threshold:.25});
-    function attach(){document.querySelectorAll('video.ayra-avatar-video').forEach(function(v){if(!v.__ayraObserved){observer.observe(v);v.__ayraObserved=true;}});}
-    document.addEventListener('DOMContentLoaded',function(){attach();syncAyraVideos();});
+    function attach(){document.querySelectorAll('video.ayra-avatar-video').forEach(function(v){if(!v.__ayraObserved){observer.observe(v);v.__ayraObserved=true;}});syncAvatarMotion();}
+    document.addEventListener('DOMContentLoaded',function(){attach();syncMotion();});
     new MutationObserver(attach).observe(document.documentElement,{childList:true,subtree:true});
-  }else{document.addEventListener('DOMContentLoaded',syncAyraVideos);}
+  }else{document.addEventListener('DOMContentLoaded',syncMotion);}
 })();
 </script></body>
 </html>

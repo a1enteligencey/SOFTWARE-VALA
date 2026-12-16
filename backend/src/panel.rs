@@ -208,7 +208,7 @@ async fn voice_status(
         "translate_license": crate::ayra::TRANSLATION_LICENSE_NOTE,
         "llm_runtime": llm,
         "voice_listen": "browser_web_speech",
-        "voice_speak": "browser_speech_synthesis",
+        "voice_speak": "local_kokoro_audio_analysis_with_browser_fallback",
         "fallback_stt": "browser_web_speech",
         "fallback_tts": "browser_speech_synthesis",
         "note": note
