@@ -250,7 +250,7 @@ fn SharedAyraPanel(csrf: RwSignal<String>, robot: bool) -> impl IntoView {
         <aside class="shared-ayra-panel" style="grid-template-rows:minmax(260px,55%) 44px minmax(90px,1fr) 170px !important" aria-label="AYRA panel">
             <button type="button" class="mobile-ayra-toggle" aria-label="Open AYRA panel">"AYRA"</button>
             <section class="shared-ayra-top">
-                <div class="shared-ayra-identity">{if robot { view! { <img class="shared-ceo-portrait" src="/ayra-ceo-portrait.jpg" alt="AYRA CEO robotic portrait"/> }.into_any() } else { view! { <AyraAvatarVideo class="shared-ayra-video"/> }.into_any() }}<div><strong>"AYRA"</strong><small>"Idle"</small></div></div>
+                <div class="shared-ayra-identity">{if robot { view! { <img class="shared-ceo-portrait" src="/ayra-ceo-portrait.jpg" alt="AYRA CEO robotic portrait"/> }.into_any() } else { view! { <AyraAvatarVideo class="shared-ayra-video"/> }.into_any() }}</div>
             </section>
             <section class="ayra-action-row" aria-label="AYRA quick actions">
                 <button type="button" title="Key" class={move||if active.get()=="key"{"ayra-tool-active"}else{""}} on:click=move |_|{active.set("key".to_owned());load_keys();}><span>"🗝"</span><small>"Key"</small>{move||if key_count.get()>0{view!{<b class="ayra-count-badge">{key_count.get()}</b>}.into_any()}else{view!{}.into_any()}}</button>
@@ -436,7 +436,6 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
             <button type="button" class="mobile-ayra-toggle" aria-label="Open AYRA panel" on:click=move |_| { if let Some(w)=web_sys::window(){ if let Some(d)=w.document(){ if let Some(p)=d.query_selector(".shared-ayra-panel,.ayra-panel").ok().flatten(){ let _=p.class_list().toggle("ayra-open"); } } } }>"AYRA"</button>
             <aside class="ayra-panel" style="grid-template-rows:minmax(260px,55%) 44px minmax(90px,1fr) 170px !important" aria-label="AYRA panel">
                 <section class="ayra-panel-top">
-                    <div class="ayra-header"><div class="ayra-avatar" data-state=move || ayra_state.get()><span>"AYRA"</span><i class="status-dot success"></i></div><div><strong>"AYRA"</strong><small>{move||ayra_action.get()}</small></div></div>
                     <AyraAvatarVideo class="ayra-development-video"/>
                 </section>
                 <section class="ayra-action-row" aria-label="AYRA quick actions">
