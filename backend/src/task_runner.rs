@@ -251,6 +251,20 @@ fn clip(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 
+fn parse_task_result(content: &str) -> Result<TaskResult, String> {
+    let mut result: TaskResult =
+        serde_json::from_str(content).map_err(|error| format!("task result JSON invalid: {error}"))?;
+    if result.result.trim().is_empty() {
+        if result.note.trim().is_empty() {
+            return Err("task result was empty".to_owned());
+        }
+        result.result = result.note.trim().to_owned();
+    }
+    result.result = clip(result.result.trim(), 12000);
+    result.note = clip(result.note.trim(), 1000);
+    Ok(result)
+}
+
 async fn request_task_result(
     client: &Client,
     ollama_url: &str,
@@ -283,16 +297,7 @@ async fn request_task_result(
         .json::<OllamaEnvelope>()
         .await
         .map_err(|error| format!("Ollama response invalid: {}", error.without_url()))?;
-    let result: TaskResult = serde_json::from_str(&envelope.message.content)
-        .map_err(|error| format!("task result JSON invalid: {error}"))?;
-    if result.result.trim().is_empty() {
-        return Err("task result was empty".to_owned());
-    }
-    Ok(TaskResult {
-        result: clip(result.result.trim(), 12000),
-        status: result.status,
-        note: clip(result.note.trim(), 1000),
-    })
+    parse_task_result(&envelope.message.content)
 }
 
 async fn save_attempt(
@@ -617,6 +622,18 @@ mod tests {
                 .unwrap();
         assert_eq!(message_count, 1);
         assert_eq!(audit_count, 2);
+    }
+
+    #[test]
+    fn empty_task_result_uses_nonempty_failure_note() {
+        let parsed = parse_task_result(&format!(
+            r#"{{"result":"","status":"failed","note":"{EXTERNAL_ACTION_NOTE}"}}"#
+        ))
+        .unwrap();
+        assert!(matches!(parsed.status, ResultStatus::Failed));
+        assert_eq!(parsed.result, EXTERNAL_ACTION_NOTE);
+        assert_eq!(parsed.note, EXTERNAL_ACTION_NOTE);
+        assert!(parse_task_result(r#"{"result":"","status":"failed","note":""}"#).is_err());
     }
 
     #[tokio::test]
