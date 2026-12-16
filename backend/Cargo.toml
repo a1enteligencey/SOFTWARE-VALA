@@ -8,9 +8,10 @@ ayraai-shared = { path = "../shared" }
 argon2 = { version = "0.5", features = ["std"] }
 axum = { version = "0.8", features = ["macros"] }
 chrono = { version = "0.4", features = ["serde"] }
+dotenvy = "0.15"
 serde.workspace = true
 serde_json.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono"] }
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
@@ -24,7 +25,6 @@ futures-util = "0.3.34"
 base64 = "0.23.1"
 chacha20poly1305 = "0.10"
 rand = "0.8"
-bytes = "1.12.2"
 ct2rs = { version = "=0.9.22", default-features = false, features = ["sentencepiece", "dnnl"] }
 transcribe-rs = { version = "0.3.12", features = ["whisper-cpp"] }
 hound = "3.5.1"

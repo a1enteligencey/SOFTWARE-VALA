@@ -3,17 +3,192 @@ use serde_json::json;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::de::DeserializeOwned;
-use wasm_bindgen::JsCast;
+use std::{cell::{Cell, RefCell}, rc::Rc};
+use wasm_bindgen::{closure::Closure, JsCast};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Headers, Request, RequestCredentials, RequestInit, RequestMode, Response};
+use web_sys::{Headers, HtmlVideoElement, MediaStream, Request, RequestCredentials, RequestInit, RequestMode, Response, RtcConfiguration, RtcPeerConnection, RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent};
 
 #[derive(Clone, Copy, PartialEq)] enum Screen { Loading, Setup, Login, App }
+
+thread_local! {
+    static LIVE_PEER: RefCell<Option<RtcPeerConnection>> = const { RefCell::new(None) };
+    static LIVE_TRACK_HANDLER: RefCell<Option<Closure<dyn FnMut(RtcTrackEvent)>>> = const { RefCell::new(None) };
+    static LIVE_ICE_HANDLER: RefCell<Option<Closure<dyn FnMut(RtcPeerConnectionIceEvent)>>> = const { RefCell::new(None) };
+}
+
+fn stop_live_peer() {
+    LIVE_PEER.with(|peer| {
+        if let Some(peer) = peer.borrow_mut().take() {
+            peer.set_ontrack(None);
+            peer.set_onicecandidate(None);
+            peer.close();
+        }
+    });
+    LIVE_TRACK_HANDLER.with(|handler| { handler.borrow_mut().take(); });
+    LIVE_ICE_HANDLER.with(|handler| { handler.borrow_mut().take(); });
+    if let Some(document) = web_sys::window().and_then(|window| window.document()) {
+        if let Some(video) = document.get_element_by_id("ayra-live-video").and_then(|element| element.dyn_into::<HtmlVideoElement>().ok()) {
+            video.set_src_object(None);
+        }
+    }
+}
+
+async fn start_live_peer(
+    session: StreamSessionResponse,
+    csrf: String,
+    error: RwSignal<String>,
+) -> Result<(), String> {
+    let ice_servers = serde_json::to_string(&session.ice_servers).map_err(|_| "ICE server configuration is invalid".to_owned())?;
+    let ice_servers = js_sys::JSON::parse(&ice_servers).map_err(|_| "ICE server configuration could not be parsed".to_owned())?;
+    let configuration = RtcConfiguration::new();
+    configuration.set_ice_servers(&ice_servers);
+    let peer = RtcPeerConnection::new_with_configuration(&configuration).map_err(|_| "WebRTC peer connection could not be created".to_owned())?;
+    let offer_sdp = session.offer.get("sdp").and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "stream response did not contain offer SDP".to_owned())?;
+    let offer = RtcSessionDescriptionInit::new(RtcSdpType::Offer);
+    offer.set_sdp(offer_sdp);
+
+    let track_handler = Closure::wrap(Box::new(move |event: RtcTrackEvent| {
+        let streams = event.streams();
+        if let Some(stream) = streams.get(0).dyn_into::<MediaStream>().ok() {
+            if let Some(video) = web_sys::window().and_then(|window| window.document())
+                .and_then(|document| document.get_element_by_id("ayra-live-video"))
+                .and_then(|element| element.dyn_into::<HtmlVideoElement>().ok())
+            {
+                video.set_src_object(Some(&stream));
+                let _ = video.play();
+            }
+        }
+    }) as Box<dyn FnMut(RtcTrackEvent)>);
+    peer.set_ontrack(Some(track_handler.as_ref().unchecked_ref()));
+
+    let candidates_ready = Rc::new(Cell::new(false));
+    let queued_candidates = Rc::new(RefCell::new(Vec::<Option<serde_json::Value>>::new()));
+    let ice_stream_id = session.stream_id.clone();
+    let ice_session_id = session.session_id.clone();
+    let ice_csrf = csrf.clone();
+    let ice_error = error;
+    let ice_ready = candidates_ready.clone();
+    let ice_queue = queued_candidates.clone();
+    let ice_handler = Closure::wrap(Box::new(move |event: RtcPeerConnectionIceEvent| {
+        let candidate = event.candidate().map(|candidate| serde_json::json!({
+            "candidate":candidate.candidate(),
+            "sdpMid":candidate.sdp_mid(),
+            "sdpMLineIndex":candidate.sdp_m_line_index()
+        }));
+        if !ice_ready.get() {
+            ice_queue.borrow_mut().push(candidate);
+            return;
+        }
+        let body = serde_json::to_string(&StreamIceRequest {
+            stream_id: ice_stream_id.clone(),
+            session_id: ice_session_id.clone(),
+            candidate,
+        }).unwrap_or_default();
+        let token = ice_csrf.clone();
+        let error = ice_error;
+        spawn_local(async move {
+            if let Err(message) = api::<serde_json::Value>("POST", "/api/stream/ice", Some(&body), Some(&token)).await {
+                error.set(format!("ICE negotiation failed: {message}"));
+            }
+        });
+    }) as Box<dyn FnMut(RtcPeerConnectionIceEvent)>);
+    peer.set_onicecandidate(Some(ice_handler.as_ref().unchecked_ref()));
+
+    if let Err(_) = JsFuture::from(peer.set_remote_description(&offer)).await {
+        peer.close();
+        return Err("WebRTC offer was rejected by the browser".to_owned());
+    }
+    let answer_value = JsFuture::from(peer.create_answer()).await.map_err(|_| "WebRTC answer could not be created".to_owned())?;
+    let answer: RtcSessionDescriptionInit = answer_value.dyn_into().map_err(|_| "WebRTC answer had an invalid shape".to_owned())?;
+    JsFuture::from(peer.set_local_description(&answer)).await.map_err(|_| "WebRTC local description could not be set".to_owned())?;
+    let local = peer.local_description().ok_or_else(|| "WebRTC local answer is unavailable".to_owned())?;
+    let request = StreamSdpRequest {
+        stream_id: session.stream_id.clone(),
+        session_id: session.session_id.clone(),
+        answer: serde_json::json!({"type":"answer","sdp":local.sdp()}),
+    };
+    let body = serde_json::to_string(&request).map_err(|_| "WebRTC answer could not be encoded".to_owned())?;
+    if let Err(message) = api::<serde_json::Value>("POST", "/api/stream/sdp", Some(&body), Some(&csrf)).await {
+        peer.close();
+        return Err(format!("stream negotiation failed: {message}"));
+    }
+
+    candidates_ready.set(true);
+    let queued = queued_candidates.borrow_mut().drain(..).collect::<Vec<_>>();
+    for candidate in queued {
+        let body = serde_json::to_string(&StreamIceRequest {
+            stream_id: session.stream_id.clone(),
+            session_id: session.session_id.clone(),
+            candidate,
+        }).map_err(|_| "ICE candidate could not be encoded".to_owned())?;
+        if let Err(message) = api::<serde_json::Value>("POST", "/api/stream/ice", Some(&body), Some(&csrf)).await {
+            peer.close();
+            return Err(format!("ICE negotiation failed: {message}"));
+        }
+    }
+
+    LIVE_PEER.with(|active| {
+        if let Some(old) = active.borrow_mut().replace(peer) { old.close(); }
+    });
+    LIVE_TRACK_HANDLER.with(|handler| { *handler.borrow_mut() = Some(track_handler); });
+    LIVE_ICE_HANDLER.with(|handler| { *handler.borrow_mut() = Some(ice_handler); });
+    Ok(())
+}
 
 async fn api<T: DeserializeOwned>(method:&str,url:&str,body:Option<&str>,csrf:Option<&str>) -> Result<(u16,T),String>{
  let window=web_sys::window().ok_or("browser unavailable")?; let headers=Headers::new().map_err(|_|"headers unavailable")?;
  headers.set("accept","application/json").map_err(|_|"headers unavailable")?; if body.is_some(){headers.set("content-type","application/json").map_err(|_|"headers unavailable")?;} if let Some(t)=csrf{headers.set("x-csrf-token",t).map_err(|_|"headers unavailable")?;}
  let o=RequestInit::new(); o.set_method(method); o.set_mode(RequestMode::SameOrigin); o.set_credentials(RequestCredentials::Include); o.set_headers(&headers); if let Some(b)=body{o.set_body(&wasm_bindgen::JsValue::from_str(b));}
  let request=Request::new_with_str_and_init(url,&o).map_err(|_|"request failed")?; let value=JsFuture::from(window.fetch_with_request(&request)).await.map_err(|_|"network failed")?; let response:Response=value.dyn_into().map_err(|_|"response failed")?; let status=response.status(); let text=JsFuture::from(response.text().map_err(|_|"response unavailable")?).await.map_err(|_|"response read failed")?; let text=text.as_string().unwrap_or_default(); if !response.ok(){return Err(serde_json::from_str::<ApiError>(&text).map(|e|e.error).unwrap_or_else(|_|format!("request failed ({status})")));} serde_json::from_str(&text).map(|v|(status,v)).map_err(|_|"invalid response".to_owned())
+}
+fn handle_stream_event<T:DeserializeOwned,F:FnMut(&str)>(data:&mut String,on_delta:&mut F,final_response:&mut Option<T>)->Result<(),String>{
+ if data.is_empty(){return Ok(())}
+ let event:serde_json::Value=serde_json::from_str(data).map_err(|_|"invalid AYRA stream event".to_owned())?;data.clear();
+ match event.get("type").and_then(serde_json::Value::as_str){
+  Some("delta")=>{let text=event.get("text").and_then(serde_json::Value::as_str).ok_or_else(||"AYRA stream delta did not contain text".to_owned())?;on_delta(text);Ok(())},
+  Some("done")=>{let response=event.get("response").cloned().ok_or_else(||"AYRA stream did not include its final response".to_owned())?;*final_response=Some(serde_json::from_value(response).map_err(|_|"invalid final AYRA response".to_owned())?);Ok(())},
+  Some("error")=>Err(event.get("error").and_then(serde_json::Value::as_str).ok_or_else(||"AYRA stream error did not include details".to_owned())?.to_owned()),
+  _=>Err("AYRA stream contained an unknown event".to_owned()),
+ }
+}
+fn handle_sse_line<T:DeserializeOwned,F:FnMut(&str)>(line:&[u8],data:&mut String,on_delta:&mut F,final_response:&mut Option<T>)->Result<(),String>{
+ let line=line.strip_suffix(b"\r").unwrap_or(line);
+ if line.is_empty(){return handle_stream_event(data,on_delta,final_response)}
+ if let Some(value)=line.strip_prefix(b"data:"){
+  let value=std::str::from_utf8(value).map_err(|_|"AYRA stream contained invalid UTF-8".to_owned())?;
+  data.push_str(value.strip_prefix(' ').unwrap_or(value));
+ }
+ Ok(())
+}
+async fn api_stream<T:DeserializeOwned,F:FnMut(&str)>(url:&str,body:&str,csrf:&str,mut on_delta:F)->Result<(u16,T),String>{
+ let window=web_sys::window().ok_or("browser unavailable")?;let headers=Headers::new().map_err(|_|"headers unavailable")?;
+ headers.set("accept","text/event-stream").map_err(|_|"headers unavailable")?;headers.set("content-type","application/json").map_err(|_|"headers unavailable")?;headers.set("x-csrf-token",csrf).map_err(|_|"headers unavailable")?;
+ let options=RequestInit::new();options.set_method("POST");options.set_mode(RequestMode::SameOrigin);options.set_credentials(RequestCredentials::Include);options.set_headers(&headers);options.set_body(&wasm_bindgen::JsValue::from_str(body));
+ let request=Request::new_with_str_and_init(url,&options).map_err(|_|"request failed")?;
+ let value=JsFuture::from(window.fetch_with_request(&request)).await.map_err(|_|"network failed")?;let response:Response=value.dyn_into().map_err(|_|"response failed")?;let status=response.status();
+ if !response.ok(){let text=JsFuture::from(response.text().map_err(|_|"response unavailable")?).await.map_err(|_|"response read failed")?.as_string().ok_or_else(||"error response was not text".to_owned())?;return Err(serde_json::from_str::<ApiError>(&text).map(|error|error.error).unwrap_or_else(|_|format!("request failed ({status})")));}
+ let body=js_sys::Reflect::get(response.as_ref(),&"body".into()).map_err(|_|"response stream unavailable")?;
+ if body.is_null()||body.is_undefined(){return Err("response did not include a readable stream".to_owned());}
+ let get_reader=js_sys::Reflect::get(&body,&"getReader".into()).map_err(|_|"response stream reader unavailable")?.dyn_into::<js_sys::Function>().map_err(|_|"response stream reader unavailable")?;
+ let reader=get_reader.call0(&body).map_err(|_|"response stream reader could not be created")?;
+ let read=js_sys::Reflect::get(&reader,&"read".into()).map_err(|_|"response stream read unavailable")?.dyn_into::<js_sys::Function>().map_err(|_|"response stream read unavailable")?;
+ let mut bytes=Vec::new();let mut event_data=String::new();let mut final_response=None;
+ loop{
+  let promise=read.call0(&reader).map_err(|_|"response stream read failed")?.dyn_into::<js_sys::Promise>().map_err(|_|"response stream reader returned an invalid result")?;
+  let item=JsFuture::from(promise).await.map_err(|_|"response stream read failed")?;
+  let done=js_sys::Reflect::get(&item,&"done".into()).map_err(|_|"response stream completion state unavailable")?.as_bool().ok_or_else(||"response stream returned an invalid completion state".to_owned())?;
+  if done{break;}
+  let value=js_sys::Reflect::get(&item,&"value".into()).map_err(|_|"response stream chunk unavailable")?;
+  let chunk=js_sys::Uint8Array::new(&value);let mut chunk_bytes=vec![0;chunk.length() as usize];chunk.copy_to(&mut chunk_bytes);bytes.extend(chunk_bytes);
+  while let Some(newline)=bytes.iter().position(|byte|*byte==b'\n'){
+   let mut line=bytes.drain(..=newline).collect::<Vec<_>>();line.pop();
+   handle_sse_line(&line,&mut event_data,&mut on_delta,&mut final_response)?;
+  }
+ }
+ if !bytes.is_empty(){handle_sse_line(&bytes,&mut event_data,&mut on_delta,&mut final_response)?;}
+ handle_stream_event(&mut event_data,&mut on_delta,&mut final_response)?;
+ final_response.map(|response|(status,response)).ok_or_else(||"AYRA stream ended before its final response".to_owned())
 }
 async fn load_csrf()->Result<String,String>{let (_,r):(_,CsrfResponse)=api("GET","/api/auth/csrf",None,None).await?;Ok(r.csrf_token)}
 fn route()->String{web_sys::window().and_then(|w|w.location().pathname().ok()).unwrap_or_else(||"/".to_owned())}
@@ -27,7 +202,7 @@ fn route()->String{web_sys::window().and_then(|w|w.location().pathname().ok()).u
 }
 
 #[component] fn Sidebar(role: String)->impl IntoView{
- let items=if role=="boss" { vec![("Boss Approval","/boss","✓")]} else { vec![("Overview","/","⌂"),("Boss Approval","/boss","✓"),("AYRA AI CEO","/ceo","AI"),("Tenants & Roles","/super-admin/tenants","T"),("Development","/development","D"),("Factory","/factory","F"),("Marketplace","/marketplace","M"),("Leads","/leads","L"),("Support","/support","S"),("Settings","/settings","⚙"),("SEO","/seo","S")]}; let current=route();
+ let items=if role=="boss" { vec![("Boss Approval","/boss","✓")]} else { vec![("Overview","/","⌂"),("Boss Approval","/boss","✓"),("AYRA AI CEO","/ceo","AI"),("Tenants & Roles","/super-admin/tenants","T"),("Development","/development","D"),("Ayra Agent","/ayra-agent","A"),("Factory","/factory","F"),("Marketplace","/marketplace","M"),("Leads","/leads","L"),("Support","/support","S"),("Settings","/settings","⚙"),("SEO","/seo","S")]}; let current=route();
  view!{<aside class="sidebar"><Brand/><nav>{items.into_iter().map(|(label,path,icon)|{let active=current==path|| (path=="/"&&current=="/");view!{<a class=if active{"nav-item active"}else{"nav-item"} href=path><span class="nav-icon">{icon}</span><span>{label}</span>{if path!="/"&&matches!(path,"/development"|"/factory"|"/marketplace"|"/leads"|"/support"|"/settings"){view!{<small>"Phase 2"</small>}.into_any()}else{().into_any()}}</a>}}).collect_view()}</nav><div class="sidebar-foot"><span class="status-dot success"></span><span>"Secure session"</span></div></aside>}
 }
 
@@ -339,7 +514,40 @@ fn SharedAyraPanel(csrf: RwSignal<String>, active_tool: RwSignal<String>, langua
         let _=js_sys::Reflect::get(&recognition,&"start".into()).unwrap().dyn_into::<js_sys::Function>().unwrap().call0(&recognition);
     };
 
-    let send_message=move||{let project=selected_project.get();let text=message_text.get().trim().to_owned();if project.is_empty(){notice.set("Select a project before sending to AYRA.".to_owned());return;}if text.is_empty(){notice.set("Enter a message for AYRA first.".to_owned());return;}let lang=language.get();let body=serde_json::to_string(&AyraMessageRequest{text:text.clone(),input_mode:"text".to_owned(),language_hint:if lang=="auto"{None}else{Some(lang)}}).unwrap();let token=csrf.get();mic_state.set("Thinking".to_owned());spawn_local(async move{match api::<AyraMessageResponse>("POST",&format!("/api/development/projects/{project}/ayra/messages"),Some(&body),Some(&token)).await{Ok((_,response))=>{message_text.set(String::new());output_text.set(response.reply_text.clone());notice.set(format!("{} · {}",response.translated_text,response.note));if voice_muted.get(){mic_state.set("Idle".to_owned());}else{mic_state.set("Speaking".to_owned());speak_reply(&response.reply_text,if response.reply_lang=="hi"{"hi-IN"}else if response.reply_lang=="hinglish"{"en-IN"}else{"en-US"});let _=web_sys::window().and_then(|w|w.set_timeout_with_callback_and_timeout_and_arguments_0(&wasm_bindgen::closure::Closure::once_into_js(move||mic_state.set("Idle".to_owned())).unchecked_into(),1600).ok());}},Err(error)=>{notice.set(error);mic_state.set("Idle".to_owned());}}});};
+    let send_message=move||{
+        let project=selected_project.get();
+        let text=message_text.get().trim().to_owned();
+        if project.is_empty(){notice.set("Select a project before sending to AYRA.".to_owned());return;}
+        if text.is_empty(){notice.set("Enter a message for AYRA first.".to_owned());return;}
+        let lang=language.get();
+        let body=serde_json::to_string(&AyraMessageRequest{text:text.clone(),input_mode:"text".to_owned(),language_hint:if lang=="auto"{None}else{Some(lang)}}).unwrap();
+        let token=csrf.get();
+        let url=format!("/api/development/projects/{project}/ayra/messages/stream");
+        output_text.set(String::new());
+        mic_state.set("Thinking".to_owned());
+        spawn_local(async move{
+            let output=output_text;
+            let state=mic_state;
+            let result=api_stream::<AyraMessageResponse,_>(&url,&body,&token,move|delta|{
+                output.update(|text|text.push_str(delta));
+                state.set("Replying".to_owned());
+            }).await;
+            match result{
+                Ok((_,response))=>{
+                    message_text.set(String::new());
+                    output_text.set(response.reply_text.clone());
+                    notice.set(format!("{} · {}",response.translated_text,response.note));
+                    if voice_muted.get(){mic_state.set("Idle".to_owned());}
+                    else{
+                        mic_state.set("Speaking".to_owned());
+                        speak_reply(&response.reply_text,if response.reply_lang=="hi"{"hi-IN"}else if response.reply_lang=="hinglish"{"en-IN"}else{"en-US"});
+                        let _=web_sys::window().and_then(|w|w.set_timeout_with_callback_and_timeout_and_arguments_0(&wasm_bindgen::closure::Closure::once_into_js(move||mic_state.set("Idle".to_owned())).unchecked_into(),1600).ok());
+                    }
+                },
+                Err(error)=>{notice.set(error);mic_state.set("Idle".to_owned());}
+            }
+        });
+    };
 
     let send_message_for_enter=send_message.clone();
     let load_tasks_for_drawer=load_tasks.clone();
@@ -385,6 +593,485 @@ fn SharedAyraPanel(csrf: RwSignal<String>, active_tool: RwSignal<String>, langua
 }
 
 #[component]
+fn AyraAgentPage(csrf: RwSignal<String>) -> impl IntoView {
+    let runtime = RwSignal::new(None::<AyraDevelopmentStatus>);
+    let provider = RwSignal::new("ollama".to_owned());
+    let model = RwSignal::new(String::new());
+    let blazer = RwSignal::new("ivory_silk_blazer".to_owned());
+    let hairstyle = RwSignal::new("neat_low_bun".to_owned());
+    let impression = RwSignal::new("friendly_warm".to_owned());
+    let accent = RwSignal::new("auto".to_owned());
+    let active_accent = RwSignal::new(AccentStyle::NeutralEnglish);
+    let mode = RwSignal::new("talk_clip".to_owned());
+    let message = RwSignal::new(String::new());
+    let history = RwSignal::new(Vec::<AgentChatTurn>::new());
+    let image_url = RwSignal::new(String::new());
+    let result_video = RwSignal::new(String::new());
+    let stream_session = RwSignal::new(None::<(String, String)>);
+    let live_cleanup = RwSignal::new(None::<(String, String)>);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(String::new());
+    let status_text = RwSignal::new("Loading agent configuration".to_owned());
+
+    spawn_local(async move {
+        match api::<AyraDevelopmentStatus>("GET", "/api/development/ayra/status", None, None).await {
+            Ok((_, value)) => {
+                let active = provider_value(&value.default_active_provider).to_owned();
+                provider.set(active.clone());
+                if let Some(storage) = web_sys::window().and_then(|window| window.local_storage().ok().flatten()) {
+                    let _ = storage.set_item("ayra_llm_provider", &active);
+                }
+                if let Some(url) = value.default_image_url.clone() { image_url.set(url); }
+                status_text.set(format!(
+                    "{} · D-ID {}",
+                    value.providers.ollama.status,
+                    value.avatar.did.status
+                ));
+                runtime.set(Some(value));
+            }
+            Err(message) => {
+                status_text.set("Configuration unavailable".to_owned());
+                error.set(message);
+            }
+        }
+    });
+
+    let send_message = std::rc::Rc::new(move || {
+        if busy.get() { return; }
+        if mode.get() == "live_webrtc" && stream_session.get().is_none() {
+            error.set("Start the live stream before sending a message.".to_owned());
+            return;
+        }
+        let text = message.get().trim().to_owned();
+        if text.is_empty() { return; }
+        let accent_selection = accent.get();
+        busy.set(true);
+        error.set(String::new());
+        status_text.set("Ayra is thinking".to_owned());
+        let request = AgentChatRequest {
+            message: text.clone(),
+            history: history.get(),
+            project_id: selected_project_id(),
+            provider: Some(provider_from_value(&provider.get())),
+            model: if model.get().trim().is_empty() { None } else { Some(model.get().trim().to_owned()) },
+            blazer: Some(blazer_from_value(&blazer.get())),
+            hairstyle: Some(hairstyle_from_value(&hairstyle.get())),
+            impression: Some(impression_from_value(&impression.get())),
+            accent: accent_override(&accent_selection),
+            mode: Some(if mode.get() == "live_webrtc" { AvatarMode::LiveWebRtc } else { AvatarMode::TalkClip }),
+        };
+        let body = match serde_json::to_string(&request) {
+            Ok(body) => body,
+            Err(_) => {
+                error.set("Message could not be prepared.".to_owned());
+                busy.set(false);
+                return;
+            }
+        };
+        let token = csrf.get();
+        let chat_history = history;
+        let current_mode = mode.get();
+        let current_stream = stream_session.get();
+        spawn_local(async move {
+            match api::<AgentChatResponse>("POST", "/api/chat", Some(&body), Some(&token)).await {
+                Ok((_, response)) => {
+                    let task_queued = response.task_id.is_some();
+                    active_accent.set(response.accent);
+                    let mut turns = chat_history.get();
+                    turns.push(AgentChatTurn { role: ChatRole::User, content: text });
+                    turns.push(AgentChatTurn { role: ChatRole::Assistant, content: response.reply_text.clone() });
+                    if turns.len() > 20 { turns.drain(..turns.len() - 20); }
+                    chat_history.set(turns);
+                    message.set(String::new());
+                    if let Some(url) = response.image_url.clone() { image_url.set(url); }
+
+                    if current_mode == "live_webrtc" {
+                        if let Some((stream_id, session_id)) = current_stream {
+                            let speak = StreamSpeakRequest {
+                                stream_id,
+                                session_id,
+                                text: response.reply_text,
+                                accent: Some(response.accent),
+                            };
+                            let speak_body = serde_json::to_string(&speak).unwrap_or_default();
+                            match api::<serde_json::Value>("POST", "/api/stream/speak", Some(&speak_body), Some(&token)).await {
+                                Ok(_) => status_text.set("Speaking on the live stream".to_owned()),
+                                Err(message) => error.set(format!("Reply generated, but live speech failed: {message}")),
+                            }
+                        }
+                    } else if let Some(talk_id) = response.talk_id {
+                        status_text.set(format!("Avatar clip: {}", response.status));
+                        for _ in 0..30 {
+                            gloo_timers::future::TimeoutFuture::new(2_000).await;
+                            let url = format!("/api/talk-status/{talk_id}");
+                            match api::<TalkStatusResponse>("GET", &url, None, None).await {
+                                Ok((_, talk)) => {
+                                    status_text.set(format!("Avatar clip: {}", talk.status));
+                                    if let Some(result) = talk.result_url {
+                                        result_video.set(result);
+                                        status_text.set("Avatar video ready".to_owned());
+                                        break;
+                                    }
+                                    if matches!(talk.status.as_str(), "error" | "rejected") { break; }
+                                }
+                                Err(message) => {
+                                    error.set(format!("Reply generated, but avatar status failed: {message}"));
+                                    break;
+                                }
+                            }
+                        }
+                    } else if let Some(message) = response.avatar_error {
+                        status_text.set("Text reply ready; avatar unavailable".to_owned());
+                        error.set(message);
+                    } else {
+                        status_text.set("Text reply ready".to_owned());
+                    }
+                    if task_queued { status_text.set("Task added to the project queue".to_owned()); }
+                    busy.set(false);
+                }
+                Err(message) => {
+                    error.set(message);
+                    status_text.set("Reply unavailable".to_owned());
+                    busy.set(false);
+                }
+            }
+        });
+    });
+    let send_from_keyboard = send_message.clone();
+    let send_from_button = send_message.clone();
+
+    let cleanup_for_start = live_cleanup;
+    let start_live = Callback::new(move |_| {
+        if busy.get() || stream_session.get().is_some() { return; }
+        busy.set(true);
+        error.set(String::new());
+        status_text.set("Connecting live avatar".to_owned());
+        let request = StreamSessionRequest {
+            blazer: Some(blazer_from_value(&blazer.get())),
+            hairstyle: Some(hairstyle_from_value(&hairstyle.get())),
+        };
+        let body = serde_json::to_string(&request).unwrap_or_default();
+        let token = csrf.get();
+        let current_error = error;
+        let cleanup_for_start = cleanup_for_start.clone();
+        spawn_local(async move {
+            match api::<StreamSessionResponse>("POST", "/api/stream/session", Some(&body), Some(&token)).await {
+                Ok((_, session)) => {
+                    image_url.set(session.image_url.clone());
+                    match start_live_peer(session.clone(), token.clone(), current_error).await {
+                        Ok(()) => {
+                            let session_ids=(session.stream_id, session.session_id);
+                            cleanup_for_start.set(Some(session_ids.clone()));
+                            stream_session.set(Some(session_ids));
+                            status_text.set("Live avatar connected".to_owned());
+                        }
+                        Err(message) => {
+                            let cleanup = format!("/api/stream/session/{}", session.stream_id);
+                            let _ = api::<serde_json::Value>("DELETE", &cleanup, Some("{}"), Some(&token)).await;
+                            error.set(message);
+                            status_text.set("Live stream unavailable".to_owned());
+                        }
+                    }
+                }
+                Err(message) => {
+                    error.set(message);
+                    status_text.set("Live stream unavailable".to_owned());
+                }
+            }
+            busy.set(false);
+        });
+    });
+
+    let cleanup_for_stop = live_cleanup;
+    let stop_live = Callback::new(move |_| {
+        stop_live_peer();
+        let session = cleanup_for_stop.get_untracked();
+        cleanup_for_stop.set(None);
+        stream_session.set(None);
+        if let Some((stream_id, _)) = session {
+            let token = csrf.get();
+            spawn_local(async move {
+                let url = format!("/api/stream/session/{stream_id}");
+                if let Err(message) = api::<serde_json::Value>("DELETE", &url, Some("{}"), Some(&token)).await {
+                    error.set(format!("Local stream stopped; provider cleanup failed: {message}"));
+                }
+            });
+        }
+        status_text.set("Live stream stopped".to_owned());
+    });
+
+    let cleanup_on_unmount = live_cleanup;
+    on_cleanup(move || {
+        stop_live_peer();
+        let session = cleanup_on_unmount.get_untracked();
+        cleanup_on_unmount.set(None);
+        if let Some((stream_id, _)) = session {
+            let token=csrf.get();
+            spawn_local(async move {
+                let url=format!("/api/stream/session/{stream_id}");
+                let _=api::<serde_json::Value>("DELETE",&url,Some("{}"),Some(&token)).await;
+            });
+        }
+    });
+
+    view! {
+        <main class="ayra-agent-page">
+            <header class="agent-page-header">
+                <a class="agent-back-link" href="/">"← Control Center"</a>
+                <div><span class="agent-eyebrow">"AYRA · HUMAN AVATAR AGENT"</span><h1>"A thoughtful reply, in Ayra’s voice."</h1></div>
+                <span class="agent-status"><i class="status-dot active"></i>{move || status_text.get()}</span>
+            </header>
+            <div class="agent-layout">
+                <section class="agent-preview-card">
+                    <div class="agent-preview-head"><div><span class="agent-eyebrow">"LIVE PRESENCE"</span><h2>"Ayra"</h2></div><span class="agent-mode-chip">{move || if mode.get()=="live_webrtc" {"LIVE WEBRTC"} else {"TALK CLIP"}}</span></div>
+                    <div class="agent-portrait-frame">
+                        <Show when=move || mode.get()=="live_webrtc" fallback=|| ()>
+                            <video id="ayra-live-video" class="agent-video" autoplay=true controls=true playsinline=true aria-label="Ayra live video stream"></video>
+                        </Show>
+                        <Show when=move || mode.get()!="live_webrtc" fallback=|| ()>
+                            <Show when=move || !result_video.get().is_empty() fallback=|| ()>
+                                <video class="agent-video" src=move || result_video.get() autoplay=true controls=true playsinline=true aria-label="Ayra talking video"></video>
+                            </Show>
+                            <Show when=move || result_video.get().is_empty() fallback=|| ()>
+                                <Show when=move || !image_url.get().is_empty() fallback=|| ()>
+                                    <img class="agent-portrait" src=move || image_url.get() alt="Ayra avatar portrait"/>
+                                </Show>
+                                <Show when=move || image_url.get().is_empty() fallback=|| ()>
+                                    <div class="agent-avatar-placeholder"><span class="agent-placeholder-orbit">"A"</span><strong>"Ayra"</strong><small>"Add a public HTTPS avatar image URL to bring the portrait online."</small></div>
+                                </Show>
+                            </Show>
+                        </Show>
+                    </div>
+                    <div class="agent-provider-line">
+                        <span><i class="status-dot success"></i>{move || format!("LLM · {}", provider.get().replace('_', " ").to_uppercase())}</span>
+                        <span>{move || {
+                            let selected = accent.get();
+                            let voice = if selected == "auto" { accent_value(&active_accent.get()).replace('_', " ").to_uppercase() } else { selected.replace('_', " ").to_uppercase() };
+                            format!("VOICE · {voice}")
+                        }}</span>
+                    </div>
+                    <Show when=move || mode.get()=="live_webrtc" fallback=|| ()>
+                        <button class="agent-secondary-button" type="button" on:click=move |_| stop_live.run(())>"Stop live stream"</button>
+                    </Show>
+                </section>
+
+                <section class="agent-control-card">
+                    <div class="agent-section-heading"><div><span class="agent-eyebrow">"PERSONALITY & LOOK"</span><h2>"Make it feel natural"</h2></div></div>
+                    <div class="agent-control-grid">
+                        <label>"Provider"<select aria-label="LLM provider" prop:value=move || provider.get() on:change=move |event| {
+                            let selected=event_target_value(&event);
+                            let previous=provider.get();
+                            let selected_provider=provider_from_value(&selected);
+                            let body=match serde_json::to_string(&SetAyraProviderRequest{provider:selected_provider}) {
+                                Ok(body)=>body,
+                                Err(_)=>{error.set("Provider selection could not be prepared.".to_owned());return;}
+                            };
+                            let token=csrf.get();
+                            provider.set(selected.clone());
+                            status_text.set("Saving provider selection".to_owned());
+                            spawn_local(async move {
+                                match api::<SetAyraProviderResponse>("POST","/api/development/ayra/provider",Some(&body),Some(&token)).await {
+                                    Ok((_,saved))=>{
+                                        let value=provider_value(&saved.active_provider).to_owned();
+                                        provider.set(value.clone());
+                                        if let Some(storage)=web_sys::window().and_then(|window|window.local_storage().ok().flatten()){let _=storage.set_item("ayra_llm_provider",&value);}
+                                        status_text.set(runtime.get().map(|status|format!("{} · D-ID {}",provider_runtime(&status,saved.active_provider).status,status.avatar.did.status)).unwrap_or_else(||"Provider saved".to_owned()));
+                                    }
+                                    Err(message)=>{provider.set(previous);error.set(message);}
+                                }
+                            });
+                        }>
+                            <option value="ollama" disabled=move || runtime.get().is_some_and(|status| !status.providers.ollama.configured || status.providers.ollama.status=="unavailable")>"Ollama"</option>
+                            <option value="gemini" disabled=move || runtime.get().is_some_and(|status| !status.providers.gemini.configured)>"Gemini"</option>
+                            <option value="openai" disabled=move || runtime.get().is_some_and(|status| !status.providers.openai.configured)>"OpenAI"</option>
+                            <option value="deepseek" disabled=move || runtime.get().is_some_and(|status| !status.providers.deepseek.configured)>"DeepSeek"</option>
+                            <option value="groq" disabled=move || runtime.get().is_some_and(|status| !status.providers.groq.configured)>"Groq"</option>
+                            <option value="huggingface" disabled=move || runtime.get().is_some_and(|status| !status.providers.huggingface.configured)>"Hugging Face"</option>
+                            <option value="openrouter" disabled=move || runtime.get().is_some_and(|status| !status.providers.openrouter.configured)>"OpenRouter"</option>
+                            <option value="nvidia" disabled=move || runtime.get().is_some_and(|status| !status.providers.nvidia.configured)>"NVIDIA"</option>
+                            <option value="custom_openai_compatible" disabled=move || runtime.get().is_some_and(|status| !status.providers.custom_openai_compatible.configured)>"Custom OpenAI-compatible"</option>
+                        </select></label>
+                        <label>"Model override"<input aria-label="Model override" placeholder="Use provider default" prop:value=move || model.get() on:input=move |event| model.set(event_target_value(&event))/></label>
+                        <label>"Blazer"<select aria-label="Light blazer" prop:value=move || blazer.get() on:change=move |event| blazer.set(event_target_value(&event))>
+                            <option value="ivory_silk_blazer">"Ivory silk"</option><option value="champagne_cream_blazer">"Champagne cream"</option><option value="ice_pearl_blazer">"Ice pearl"</option><option value="blush_sand_blazer">"Blush sand"</option><option value="sky_mist_blazer">"Sky mist"</option>
+                        </select></label>
+                        <label>"Hair"<select aria-label="Bun hairstyle" prop:value=move || hairstyle.get() on:change=move |event| hairstyle.set(event_target_value(&event))>
+                            <option value="neat_low_bun">"Neat low bun"</option><option value="soft_chignon_bun">"Soft chignon bun"</option><option value="sleek_high_bun">"Sleek high bun"</option><option value="polished_side_bun">"Polished side bun"</option>
+                        </select></label>
+                        <label>"Impression"<select aria-label="Impression" prop:value=move || impression.get() on:change=move |event| impression.set(event_target_value(&event))>
+                            <option value="friendly_warm">"Friendly warm"</option><option value="charming_eager">"Charming eager"</option><option value="light_witty_banter">"Light witty banter"</option><option value="playful_tease_safe">"Playful, respectful"</option><option value="confident_executive">"Confident executive"</option>
+                        </select></label>
+                        <label>"Accent"<select aria-label="Accent" prop:value=move || accent.get() on:change=move |event| {
+                            let selected = event_target_value(&event);
+                            if selected != "auto" { active_accent.set(accent_from_value(&selected)); }
+                            accent.set(selected);
+                        }>
+                            <option value="auto">"Auto detect"</option><option value="neutral_english">"Neutral English"</option><option value="indian_english">"Indian English"</option><option value="american_english">"American English"</option><option value="british_english">"British English"</option><option value="natural_hindi">"Natural Hindi"</option><option value="hinglish_friendly">"Friendly Hinglish"</option>
+                        </select></label>
+                        <label>"Playback mode"<select aria-label="Avatar playback mode" prop:value=move || mode.get() on:change=move |event| {
+                            let value=event_target_value(&event);
+                            if value!="live_webrtc" && stream_session.get().is_some() {
+                                error.set("Stop the live stream before switching playback modes.".to_owned());
+                            } else { mode.set(value); }
+                        }><option value="talk_clip">"Talk Clip"</option><option value="live_webrtc">"Live WebRTC"</option></select></label>
+                    </div>
+                    <div class="agent-provider-status">
+                        <Show when=move || runtime.get().is_some() fallback=|| view! { <span>"Checking provider configuration…"</span> }>
+                            {move || runtime.get().map(|value| {
+                                let active = provider_runtime(&value,provider_from_value(&provider.get()));
+                                match active.status.as_str() {
+                                    "connected" => view!{<span class="agent-ready"><i class="status-dot success"></i>"Provider connected"</span>}.into_any(),
+                                    "configured" => view!{<span class="agent-ready"><i class="status-dot success"></i>"Provider configured"</span>}.into_any(),
+                                    _ => view!{<span class="agent-missing"><i class="status-dot error"></i>"Provider unavailable or not configured on the server"</span>}.into_any(),
+                                }
+                            })}
+                        </Show>
+                        <span>{move || runtime.get().map(|value| {
+                            if !value.look_generation_available {"Looks need D-ID or Ideogram configuration"}
+                            else if mode.get()=="live_webrtc" {
+                                if value.avatar.did.configured && value.image_configured {"D-ID stream configured"} else {"D-ID stream or avatar image unavailable"}
+                            } else if value.image_configured {
+                                if value.avatar.did.configured {"Avatar image and D-ID configured"} else {"Avatar image configured · D-ID unavailable"}
+                            } else {"Add a public HTTPS avatar image URL"}
+                        }).unwrap_or("Status unavailable")}</span>
+                    </div>
+                    <div class="agent-chat-log" role="log" aria-live="polite">
+                        {move || if history.get().is_empty() {
+                            view!{<div class="agent-empty-chat"><span>"Your conversation starts here."</span><small>"Replies use the selected provider and real session context."</small></div>}.into_any()
+                        } else {
+                            history.get().into_iter().map(|turn| {
+                                let (class, label) = match turn.role { ChatRole::User => ("agent-message user", "YOU"), ChatRole::Assistant => ("agent-message ayra", "AYRA") };
+                                view!{<article class=class><small>{label}</small><p>{turn.content}</p></article>}
+                            }).collect_view().into_any()
+                        }}
+                    </div>
+                    <div class="agent-compose">
+                        <textarea aria-label="Message Ayra" placeholder="Talk to Ayra naturally…" prop:value=move || message.get() on:input=move |event| message.set(event_target_value(&event)) on:keydown=move |event| {
+                            if event.key()=="Enter" && !event.shift_key() { event.prevent_default(); send_from_keyboard(); }
+                        }></textarea>
+                        <div class="agent-compose-actions">
+                            <span>"Replies are generated by the selected model."</span>
+                            <Show when=move || mode.get()=="live_webrtc" fallback=|| ()>
+                                <button type="button" class="agent-secondary-button" disabled=move || busy.get() on:click=move |_| start_live.run(())>"Start live"</button>
+                            </Show>
+                            <button type="button" class="agent-send-button" disabled=move || busy.get() on:click=move |_| send_from_button()>{move || if busy.get() {"Working…"} else {"Send"}}</button>
+                        </div>
+                    </div>
+                    <Show when=move || !error.get().is_empty() fallback=|| ()>
+                        <p class="agent-error" role="alert">{move || error.get()}</p>
+                    </Show>
+                </section>
+            </div>
+        </main>
+    }
+}
+
+fn provider_value(provider: &LlmProvider) -> &'static str {
+    match provider {
+        LlmProvider::Gemini => "gemini",
+        LlmProvider::OpenAi => "openai",
+        LlmProvider::Ollama => "ollama",
+        LlmProvider::CustomOpenAiCompatible => "custom_openai_compatible",
+        LlmProvider::Groq => "groq",
+        LlmProvider::DeepSeek => "deepseek",
+        LlmProvider::HuggingFace => "huggingface",
+        LlmProvider::OpenRouter => "openrouter",
+        LlmProvider::Nvidia => "nvidia",
+    }
+}
+
+fn provider_from_value(value: &str) -> LlmProvider {
+    match value {
+        "gemini" => LlmProvider::Gemini,
+        "openai" => LlmProvider::OpenAi,
+        "ollama" => LlmProvider::Ollama,
+        "custom_openai_compatible" => LlmProvider::CustomOpenAiCompatible,
+        "groq" => LlmProvider::Groq,
+        "deepseek" => LlmProvider::DeepSeek,
+        "huggingface" => LlmProvider::HuggingFace,
+        "openrouter" => LlmProvider::OpenRouter,
+        "nvidia" => LlmProvider::Nvidia,
+        _ => LlmProvider::Ollama,
+    }
+}
+
+fn blazer_from_value(value: &str) -> BlazerPreset {
+    match value {
+        "champagne_cream_blazer" => BlazerPreset::ChampagneCreamBlazer,
+        "ice_pearl_blazer" => BlazerPreset::IcePearlBlazer,
+        "blush_sand_blazer" => BlazerPreset::BlushSandBlazer,
+        "sky_mist_blazer" => BlazerPreset::SkyMistBlazer,
+        _ => BlazerPreset::IvorySilkBlazer,
+    }
+}
+
+fn hairstyle_from_value(value: &str) -> BunHairstyle {
+    match value {
+        "soft_chignon_bun" => BunHairstyle::SoftChignonBun,
+        "sleek_high_bun" => BunHairstyle::SleekHighBun,
+        "polished_side_bun" => BunHairstyle::PolishedSideBun,
+        _ => BunHairstyle::NeatLowBun,
+    }
+}
+
+fn impression_from_value(value: &str) -> Impression {
+    match value {
+        "charming_eager" => Impression::CharmingEager,
+        "light_witty_banter" => Impression::LightWittyBanter,
+        "playful_tease_safe" => Impression::PlayfulTeaseSafe,
+        "confident_executive" => Impression::ConfidentExecutive,
+        _ => Impression::FriendlyWarm,
+    }
+}
+
+fn accent_from_value(value: &str) -> AccentStyle {
+    match value {
+        "indian_english" => AccentStyle::IndianEnglish,
+        "american_english" => AccentStyle::AmericanEnglish,
+        "british_english" => AccentStyle::BritishEnglish,
+        "natural_hindi" => AccentStyle::NaturalHindi,
+        "hinglish_friendly" => AccentStyle::HinglishFriendly,
+        _ => AccentStyle::NeutralEnglish,
+    }
+}
+
+fn accent_override(value: &str) -> Option<AccentStyle> {
+    (value != "auto").then(|| accent_from_value(value))
+}
+
+fn accent_value(accent: &AccentStyle) -> &'static str {
+    match accent {
+        AccentStyle::NeutralEnglish => "neutral_english",
+        AccentStyle::IndianEnglish => "indian_english",
+        AccentStyle::AmericanEnglish => "american_english",
+        AccentStyle::BritishEnglish => "british_english",
+        AccentStyle::NaturalHindi => "natural_hindi",
+        AccentStyle::HinglishFriendly => "hinglish_friendly",
+    }
+}
+
+fn provider_runtime(status: &AyraDevelopmentStatus, provider: LlmProvider) -> &ProviderRuntimeStatus {
+    match provider {
+        LlmProvider::Ollama => &status.providers.ollama,
+        LlmProvider::Gemini => &status.providers.gemini,
+        LlmProvider::OpenAi => &status.providers.openai,
+        LlmProvider::DeepSeek => &status.providers.deepseek,
+        LlmProvider::Groq => &status.providers.groq,
+        LlmProvider::HuggingFace => &status.providers.huggingface,
+        LlmProvider::OpenRouter => &status.providers.openrouter,
+        LlmProvider::Nvidia => &status.providers.nvidia,
+        LlmProvider::CustomOpenAiCompatible => &status.providers.custom_openai_compatible,
+    }
+}
+
+fn selected_project_id() -> Option<String> {
+    web_sys::window()
+        .and_then(|window| window.local_storage().ok().flatten())
+        .and_then(|storage| storage.get_item("ayra_selected_project").ok().flatten())
+        .filter(|project_id| !project_id.is_empty())
+}
+
+#[component]
 fn Placeholder(path:String)->impl IntoView{
     let label=match path.as_str(){"/development"=>"Development #3","/factory"=>"Factory","/marketplace"=>"Marketplace","/reseller"=>"Reseller","/franchise"=>"Franchise","/client"=>"Client","/leads"=>"Leads","/support"=>"Support","/settings"=>"Settings","/seo"=>"SEO",_=>"Module"};
     view!{<div class="page"><div class="placeholder"><span class="eyebrow">"HONEST PLACEHOLDER"</span><h2>{label}</h2><p>"This module is not implemented yet. No sample data or fake status is shown."</p></div></div>}
@@ -400,6 +1087,7 @@ fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{
     let allowed=role=="super_admin" || (role=="boss" && path=="/boss");
     if !allowed { return view!{<main class="auth-page"><section class="auth-card"><span class="eyebrow">"403 FORBIDDEN"</span><h1>"Access denied"</h1><p>"Your role does not have access to this route."</p></section></main>}.into_any(); }
     if path=="/development" { return view!{<DevelopmentPage csrf/>}.into_any(); }
+    if path=="/ayra-agent" { return view!{<AyraAgentPage csrf/>}.into_any(); }
     view!{
         <div class="app-shell module-app-shell" on:keydown=move|event|{if event.key()=="Escape"{active_panel_tool.set(String::new());}}>
             <button type="button" class="mobile-nav-toggle" aria-label="Open navigation" on:click=move |_| { if let Some(w)=web_sys::window(){ if let Some(d)=w.document(){ if let Some(app)=d.query_selector(".module-app-shell").ok().flatten(){ let _=app.class_list().toggle("sidebar-open"); } } } }>"☰"</button>
@@ -451,6 +1139,61 @@ pub fn App() -> impl IntoView {
 #[wasm_bindgen::prelude::wasm_bindgen(start)] pub fn start()->Result<(),wasm_bindgen::JsValue>{console_error_panic_hook::set_once();leptos::mount::mount_to_body(App);Ok(())}
 #[derive(Clone)]
 struct SystemEvent { kind: &'static str, text: String, timestamp: String }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider_status(configured: bool, status: &str) -> ProviderRuntimeStatus {
+        ProviderRuntimeStatus { configured, status: status.to_owned(), model: None }
+    }
+
+    fn status(default_active_provider: LlmProvider, ollama: ProviderRuntimeStatus, gemini: ProviderRuntimeStatus) -> AyraDevelopmentStatus {
+        AyraDevelopmentStatus {
+            default_active_provider,
+            providers: LlmProviderStatuses {
+                ollama,
+                gemini,
+                openai: provider_status(false, "unavailable"),
+                deepseek: provider_status(false, "unavailable"),
+                groq: provider_status(false, "unavailable"),
+                huggingface: provider_status(false, "unavailable"),
+                openrouter: provider_status(false, "unavailable"),
+                nvidia: provider_status(false, "unavailable"),
+                custom_openai_compatible: provider_status(false, "unavailable"),
+            },
+            avatar: AvatarServiceStatuses {
+                did: AvatarServiceStatus { configured: false, status: "unavailable".to_owned() },
+                elevenlabs: AvatarServiceStatus { configured: false, status: "unavailable".to_owned() },
+                murf: AvatarServiceStatus { configured: false, status: "unavailable".to_owned() },
+                ideogram: AvatarServiceStatus { configured: false, status: "unavailable".to_owned() },
+            },
+            image_configured: false,
+            look_generation_available: false,
+            default_image_url: None,
+        }
+    }
+
+    #[test]
+    fn uses_the_server_selected_provider_and_reports_unconfigured_providers() {
+        let value = status(LlmProvider::Ollama, provider_status(true, "connected"), provider_status(false, "unavailable"));
+        assert_eq!(value.default_active_provider, LlmProvider::Ollama);
+        assert_eq!(provider_runtime(&value, LlmProvider::Gemini).status, "unavailable");
+    }
+
+    #[test]
+    fn provider_value_round_trips_new_provider_names() {
+        for provider in [LlmProvider::HuggingFace, LlmProvider::OpenRouter, LlmProvider::Nvidia] {
+            assert_eq!(provider_from_value(provider_value(&provider)), provider);
+        }
+    }
+
+    #[test]
+    fn accent_auto_detection_is_not_overridden_by_the_ui() {
+        assert_eq!(accent_override("auto"), None);
+        assert_eq!(accent_override("natural_hindi"), Some(AccentStyle::NaturalHindi));
+    }
+}
 fn system_timestamp() -> String { js_sys::Date::new_0().to_locale_time_string("en-US").as_string().unwrap_or_else(|| "now".to_owned()) }
 fn format_bytes(size: i64) -> String { if size < 1024 { format!("{size} B") } else if size < 1_048_576 { format!("{:.1} KiB", size as f64 / 1024.0) } else if size < 1_073_741_824 { format!("{:.1} MiB", size as f64 / 1_048_576.0) } else { format!("{:.1} GiB", size as f64 / 1_073_741_824.0) } }
 fn is_sensitive_filename(name: &str) -> bool { let name=name.to_ascii_lowercase(); name == ".env" || name.starts_with(".env.") || name.ends_with(".pem") || name.ends_with(".key") || name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.contains("secret") || name.starts_with("credentials") }
@@ -515,12 +1258,12 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
     let browser_open=RwSignal::new(false); let explorer_open=RwSignal::new(false); let project_create_open=RwSignal::new(false); let pending_approvals=RwSignal::new(None::<i64>);
     let projects=RwSignal::new(Vec::<DevelopmentProjectEntry>::new()); let selected_project=RwSignal::new(String::new()); let new_project_name=RwSignal::new(String::new());
     let files=RwSignal::new(Vec::<DevelopmentFileEntry>::new()); let tasks=RwSignal::new(Vec::<DevelopmentTaskEntry>::new()); let preview=RwSignal::new(None::<DevelopmentFileContentResponse>);
-    let events=RwSignal::new(Vec::<SystemEvent>::new());  let active_tool=RwSignal::new(String::new()); let key_count=RwSignal::new(0usize); let memory_offset=RwSignal::new(0i64); let batch_tasks_time=RwSignal::new(String::new()); let keys=RwSignal::new(Vec::<AyraKeyEntry>::new()); let key_label=RwSignal::new(String::new()); let key_type=RwSignal::new("other".to_owned()); let key_url=RwSignal::new(String::new()); let key_username=RwSignal::new(String::new()); let key_password=RwSignal::new(String::new()); let key_form_open=RwSignal::new(false); let memories=RwSignal::new(Vec::<AyraMemoryEntry>::new()); let memory_text=RwSignal::new(String::new()); let memory_category=RwSignal::new(String::new()); let batch_tasks_text=RwSignal::new(String::new()); let task_title=RwSignal::new(String::new()); let notice=RwSignal::new(String::new()); let ayra_action=RwSignal::new("Idle".to_owned()); let engine_label=RwSignal::new("Checking runtime...".to_owned()); let ayra_state=RwSignal::new("idle".to_owned()); let language=RwSignal::new(web_sys::window().and_then(|w|w.local_storage().ok().flatten()).and_then(|s|s.get_item("ayra_language").ok().flatten()).unwrap_or_else(||"auto".to_owned())); let voice_target=RwSignal::new("composer".to_owned()); let voice_muted=RwSignal::new(web_sys::window().and_then(|w|w.local_storage().ok().flatten()).and_then(|s|s.get_item("ayra_voice_muted").ok().flatten()).is_some_and(|v|v=="true")); let messages=RwSignal::new(Vec::<AyraMessageEntry>::new());
+    let events=RwSignal::new(Vec::<SystemEvent>::new());  let active_tool=RwSignal::new(String::new()); let key_count=RwSignal::new(0usize); let memory_offset=RwSignal::new(0i64); let batch_tasks_time=RwSignal::new(String::new()); let keys=RwSignal::new(Vec::<AyraKeyEntry>::new()); let key_label=RwSignal::new(String::new()); let key_type=RwSignal::new("other".to_owned()); let key_url=RwSignal::new(String::new()); let key_username=RwSignal::new(String::new()); let key_password=RwSignal::new(String::new()); let key_form_open=RwSignal::new(false); let memories=RwSignal::new(Vec::<AyraMemoryEntry>::new()); let memory_text=RwSignal::new(String::new()); let memory_category=RwSignal::new(String::new()); let batch_tasks_text=RwSignal::new(String::new()); let task_title=RwSignal::new(String::new()); let notice=RwSignal::new(String::new()); let ayra_action=RwSignal::new("Idle".to_owned()); let engine_label=RwSignal::new("Checking runtime...".to_owned()); let ayra_state=RwSignal::new("idle".to_owned()); let language=RwSignal::new(web_sys::window().and_then(|w|w.local_storage().ok().flatten()).and_then(|s|s.get_item("ayra_language").ok().flatten()).unwrap_or_else(||"auto".to_owned())); let voice_target=RwSignal::new("composer".to_owned()); let voice_muted=RwSignal::new(web_sys::window().and_then(|w|w.local_storage().ok().flatten()).and_then(|s|s.get_item("ayra_voice_muted").ok().flatten()).is_some_and(|v|v=="true")); let messages=RwSignal::new(Vec::<AyraMessageEntry>::new()); let streaming_reply=RwSignal::new(String::new());
     let history_status=RwSignal::new("loading".to_owned());
     let push_event=move|kind:&'static str,text:String| events.update(|items|items.insert(0,SystemEvent{kind,text,timestamp:system_timestamp()}));
     spawn_local(async move{if let Ok((_,overview))=api::<OverviewResponse>("GET","/api/super-admin/overview",None,None).await{pending_approvals.set(Some(overview.pending_approvals));}});
 
-    let load_project=std::sync::Arc::new(move||{let project_id=selected_project.get();files.set(Vec::new());tasks.set(Vec::new());preview.set(None);load_ayra_history(project_id.clone(),selected_project,messages,history_status,notice);if project_id.is_empty(){return;}let f=project_id.clone();let t=project_id.clone();spawn_local(async move{let url=format!("/api/development/projects/{f}/files");if let Ok((_,v))=api::<Vec<DevelopmentFileEntry>>("GET",&url,None,None).await{files.set(v);}let url=format!("/api/development/projects/{t}/tasks");if let Ok((_,v))=api::<Vec<DevelopmentTaskEntry>>("GET",&url,None,None).await{tasks.set(v);}});});
+    let load_project=std::sync::Arc::new(move||{let project_id=selected_project.get();files.set(Vec::new());tasks.set(Vec::new());preview.set(None);streaming_reply.set(String::new());load_ayra_history(project_id.clone(),selected_project,messages,history_status,notice);if project_id.is_empty(){return;}let f=project_id.clone();let t=project_id.clone();spawn_local(async move{let url=format!("/api/development/projects/{f}/files");if let Ok((_,v))=api::<Vec<DevelopmentFileEntry>>("GET",&url,None,None).await{files.set(v);}let url=format!("/api/development/projects/{t}/tasks");if let Ok((_,v))=api::<Vec<DevelopmentTaskEntry>>("GET",&url,None,None).await{tasks.set(v);}});});
     let load_project_for_projects=load_project.clone();
     let load_projects=std::sync::Arc::new(move||{let load_project=load_project_for_projects.clone();spawn_local(async move{match api::<Vec<DevelopmentProjectEntry>>("GET","/api/development/projects",None,None).await{Ok((_,value))=>{let stored=web_sys::window().and_then(|w|w.local_storage().ok().flatten()).and_then(|s|s.get_item("ayra_selected_project").ok().flatten());let current=selected_project.get();let selected=if value.iter().any(|p|p.id==current){current}else if stored.as_ref().is_some_and(|id|value.iter().any(|p|p.id==*id)){stored.unwrap()}else{value.first().map(|p|p.id.clone()).unwrap_or_default()};selected_project.set(selected.clone());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){if selected.is_empty(){let _=storage.remove_item("ayra_selected_project");}else{let _=storage.set_item("ayra_selected_project",&selected);}}projects.set(value);load_project();},Err(message)=>notice.set(message)}});});
     load_projects();
@@ -546,11 +1289,38 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
         if text.is_empty(){notice.set("Enter a message for AYRA.".to_owned());ayra_state.set("confused".to_owned());return;}
         let body=serde_json::to_string(&AyraMessageRequest{text:text.clone(),input_mode:"text".to_owned(),language_hint:Some(language.get())}).unwrap();
         let token=csrf.get(); let load_project=load_project_for_task.clone();
+        let url=format!("/api/development/projects/{project_id}/ayra/messages/stream");
+        let expected_project=project_id.clone();
         ayra_action.set("Thinking".to_owned()); ayra_state.set("thinking".to_owned());
-        spawn_local(async move{match api::<AyraMessageResponse>("POST",&format!("/api/development/projects/{project_id}/ayra/messages"),Some(&body),Some(&token)).await{
-            Ok((_,response))=>{task_title.set(String::new());let message=if response.task_id.is_empty(){format!("AYRA replied using {}",response.note)}else{format!("Task queued: {} ({}) — {}",response.translated_text,response.task_id,response.note)};notice.set(message.clone());push_event("SYSTEM",message);ayra_action.set(if response.task_id.is_empty(){"AYRA replied".to_owned()}else{"Task queued; execution pending".to_owned()});ayra_state.set(if voice_muted.get(){"idle".to_owned()}else{"speaking".to_owned()});if !voice_muted.get(){speak_reply(&response.reply_text,if response.reply_lang=="hi"{"hi-IN"}else if response.reply_lang=="hinglish"{"en-IN"}else{"en-US"});}load_project();let _=web_sys::window().unwrap().set_timeout_with_callback_and_timeout_and_arguments_0(&wasm_bindgen::closure::Closure::once_into_js(move||ayra_state.set("idle".to_owned())).unchecked_into(),1600);},
-            Err(message)=>{notice.set(message.clone());push_event("SYSTEM",message);ayra_action.set("Idle".to_owned());ayra_state.set("confused".to_owned());}
-        }});
+        streaming_reply.set(String::new());
+        spawn_local(async move{
+            let reply_stream=streaming_reply;
+            let selected=selected_project;
+            let expected=expected_project.clone();
+            let result=api_stream::<AyraMessageResponse,_>(&url,&body,&token,move|delta|{
+                if selected.get()==expected{
+                    reply_stream.update(|reply|reply.push_str(delta));
+                    ayra_action.set("Replying live".to_owned());
+                    ayra_state.set("working".to_owned());
+                }
+            }).await;
+            match result{
+                Ok((_,response))=>{
+                    if selected_project.get()==expected_project{
+                        task_title.set(String::new());
+                        streaming_reply.set(String::new());
+                        load_project();
+                    }
+                    let message=if response.task_id.is_empty(){format!("AYRA replied using {}",response.note)}else{format!("Task queued: {} ({}) — {}",response.translated_text,response.task_id,response.note)};
+                    notice.set(message.clone());push_event("SYSTEM",message);
+                    ayra_action.set(if response.task_id.is_empty(){"AYRA replied".to_owned()}else{"Task queued; execution pending".to_owned()});
+                    ayra_state.set(if voice_muted.get(){"idle".to_owned()}else{"speaking".to_owned()});
+                    if !voice_muted.get(){speak_reply(&response.reply_text,if response.reply_lang=="hi"{"hi-IN"}else if response.reply_lang=="hinglish"{"en-IN"}else{"en-US"});}
+                    let _=web_sys::window().unwrap().set_timeout_with_callback_and_timeout_and_arguments_0(&wasm_bindgen::closure::Closure::once_into_js(move||ayra_state.set("idle".to_owned())).unchecked_into(),1600);
+                },
+                Err(message)=>{notice.set(message.clone());push_event("SYSTEM",message);ayra_action.set("Idle".to_owned());ayra_state.set("confused".to_owned());}
+            }
+        });
     });
     let start_voice=move||{
         if !speech_recognition_available(){notice.set("Voice input is not supported in this browser".to_owned());ayra_state.set("idle".to_owned());return;}
@@ -584,19 +1354,8 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
             <aside class="development-sidebar" aria-label="Development navigation"><div class="development-brand"><span class="brand-mark">"DV"</span><div><strong>"SOFTWARE VALA"</strong><span>"Development #3"</span></div></div><nav class="dev-groups">{groups.into_iter().map(|(title,items)|view!{<details class="dev-group"><summary><span>{title}</span><span class="chevron">"⌄"</span></summary><div class="dev-group-items">{items.iter().map(|item|{let label=*item;let open_file_picker=open_file_picker_for_sidebar.clone();view!{<button type="button" on:click=move |_|{if label=="Uploads"{open_file_picker();}else{show_notice("Not implemented yet (next step)");}}>{label}</button>}}).collect_view()}</div></details>}).collect_view()}</nav><div class="dev-sidebar-footer"><a href="/">"← Control Center"</a><span><i class="status-dot success"></i>"Session active"</span></div></aside>
             <main class="development-center" aria-label="Development workspace"><div class="search-strip" aria-label="AYRA search display"><span>"Ask AYRA or enter a website URL..."</span><button type="button" class="icon-button grid-button" title="Browser sessions" aria-label="Open browser sessions" on:click=move |_|browser_open.update(|v|*v=!*v)>"⌗"</button><Show when=move||browser_open.get() fallback=||()><div class="browser-popover" role="dialog" aria-label="Browser sessions"><strong>"Browser sessions (0)"</strong><p>"No active browser session."</p><button type="button" on:click=move |_|browser_open.set(false)>"Close"</button></div></Show></div><div class="status-strip" role="status"><span class="status-dot success"></span><span>{move||format!("AYRA action: {}",ayra_action.get())}</span><small>{move || engine_label.get()}</small></div><section class="browser-grid" aria-label="Browser slots">{(1..=5).map(|index|view!{<article class="browser-slot"><span>{format!("Browser {index}")}</span><small>"Empty"</small></article>}).collect_view()}</section><div class="browser-empty"><strong>"No active browser session."</strong><p>"AYRA's live browser pages will appear here when connected."</p></div><button type="button" class="secondary-button explorer-toggle" on:click=move |_|explorer_open.update(|v|*v=!*v)>"Open repository explorer"</button><Show when=move||explorer_open.get() fallback=||()><section class="explorer-panel"><span class="eyebrow">"PROJECT FILES"</span>{move||if files.get().is_empty(){view!{<p>"No uploaded files yet."</p>}.into_any()}else{files.get().into_iter().map(|file|{let file_for_read=file.clone();view!{<button type="button" class="file-row" on:click=move |_|read_file(file_for_read.clone())><strong>{file.filename.clone()}</strong><span>{format_bytes(file.size_bytes)}</span><small>{file.sha256.chars().take(12).collect::<String>()}</small></button>}}).collect_view().into_any()}}<Show when=move||preview.get().is_some() fallback=||()>{move||preview.get().map(|value|view!{<div class="file-preview"><strong>{value.filename}</strong><small>{format!("{} bytes • {} • {}",value.size_bytes,value.sha256,value.encoding)}</small><pre>{value.preview}</pre></div>})}</Show></section></Show><p class="dev-notice" role="status">{move||notice.get()}</p></main>
             <button type="button" class="mobile-ayra-toggle" aria-label="Open AYRA panel" on:click=move |_| { if let Some(w)=web_sys::window(){ if let Some(d)=w.document(){ if let Some(p)=d.query_selector(".shared-ayra-panel,.ayra-panel").ok().flatten(){ let _=p.class_list().toggle("ayra-open"); } } } }>"AYRA"</button>
-            <aside class="ayra-panel" style="grid-template-rows:minmax(260px,42%) 52px minmax(90px,1fr) 170px !important" aria-label="AYRA panel" on:keydown=move|ev|{if ev.key()=="Escape"{active_tool.set(String::new());}}><Show when=move||!active_tool.get().is_empty() fallback=||()><div class="drawer-scrim" role="presentation" on:click=move |_|active_tool.set(String::new())></div></Show>
+            <aside class="ayra-panel" style="grid-template-rows:minmax(260px,52%) 52px minmax(90px,1fr) 150px !important" aria-label="AYRA panel" on:keydown=move|ev|{if ev.key()=="Escape"{active_tool.set(String::new());}}><Show when=move||!active_tool.get().is_empty() fallback=||()><div class="drawer-scrim" role="presentation" on:click=move |_|active_tool.set(String::new())></div></Show>
                 <section class="ayra-panel-top">
-                    <div class="ayra-top-actions" aria-label="AYRA top actions">
-                        <span class="ayra-status-chip" role="status"><span class=move||match ayra_state.get().as_str(){"listening"=>"status-dot active","thinking"|"speaking"|"working"=>"status-dot working","confused"=>"status-dot error",_=>"status-dot success"}></span>{move||ayra_action.get()}</span>
-                        <button type="button" title="Open Key Vault" aria-label="Open Key Vault" on:click=move |_|active_tool.set("key".to_owned())><AyraActionIcon kind="key"/></button>
-                        <button type="button" title="Open Brain and Memory" aria-label="Open Brain and Memory" on:click=move |_|active_tool.set("brain".to_owned())><AyraActionIcon kind="brain"/></button>
-                        <button type="button" title="Open Day Tasks" aria-label="Open Day Tasks" on:click=move |_|active_tool.set("task".to_owned())><AyraActionIcon kind="task"/></button>
-                        <button type="button" title="Open voice controls" aria-label="Open voice controls" on:click=move |_|active_tool.set("mic".to_owned())><AyraActionIcon kind="mic"/></button>
-                        <button type="button" class="notification-action" title="Open approvals" aria-label="Open approvals" on:click=move |_|{if let Some(window)=web_sys::window(){let _=window.location().set_href("/boss");}}><AyraActionIcon kind="bell"/><Show when=move||pending_approvals.get().is_some_and(|count|count>0) fallback=||()><span class="notification-dot" aria-label="Pending approvals"></span></Show></button>
-                        <select aria-label="Language" title="Voice and translation language" prop:value=move||language.get() on:change=move|ev|{let value=event_target_value(&ev);language.set(value.clone());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_language",&value);}}><option value="auto">"Auto"</option><option value="en">"EN"</option><option value="hi">"HI"</option></select>
-                        <button type="button" title="Settings" aria-label="Settings" on:click=move |_|{if let Some(window)=web_sys::window(){let _=window.location().set_href("/settings");}}><AyraActionIcon kind="settings"/></button>
-                        <span class="role-badge" aria-label="Signed-in role">"SUPER ADMIN"</span>
-                    </div>
                     <AyraAvatarVideo class="ayra-development-video"/>
                 </section>
                 <section class="ayra-action-row" aria-label="AYRA quick actions">
@@ -614,7 +1373,37 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
                     {move||memories.get().into_iter().map(|memory|{let id=memory.id.clone();view!{<div class="ayra-memory-row"><p>{memory.content.clone()}</p><button type="button" title="Delete memory" on:click=move |_|{let id=id.clone();let token=csrf.get();spawn_local(async move{let url=format!("/api/development/memory/{id}");if let Ok((_,value))=api::<serde_json::Value>("DELETE",&url,Some("{}"),Some(&token)).await{let _=value;if let Ok((_,items))=api::<Vec<AyraMemoryEntry>>("GET","/api/development/memory?limit=100&offset=0",None,None).await{memories.set(items);}}});}>"Delete"</button></div>}}).collect_view()}</div></Show>
                 <Show when=move||active_tool.get()=="task" fallback=||()><div class="ayra-inline-tool" role="dialog" aria-modal="true"><div class="ayra-inline-tool-head"><strong>"DAY TASKS"</strong><button type="button" aria-label="Close" on:click=move |_|active_tool.set(String::new())>"×"</button></div><input aria-label="Scheduled time" type="time" prop:value=move||batch_tasks_time.get() on:input=move|ev|batch_tasks_time.set(event_target_value(&ev))/><textarea aria-label="Full day tasks" placeholder="One task per line..." on:focus=move |_|voice_target.set("batch_tasks".to_owned()) prop:value=move||batch_tasks_text.get() on:input=move|ev|batch_tasks_text.set(event_target_value(&ev))></textarea><button type="button" class="ayra-inline-action" on:click=move |_|{let project=selected_project.get();if project.is_empty(){notice.set("Select a project first".to_owned());return;}let batch_items=batch_tasks_text.get().lines().map(str::trim).filter(|v|!v.is_empty()).map(|title|BatchDevelopmentTaskItem{title:title.to_owned(),description:None,scheduled_for:if batch_tasks_time.get().is_empty(){None}else{Some(batch_tasks_time.get())}}).collect::<Vec<_>>();if batch_items.is_empty(){notice.set("Enter at least one task".to_owned());return;}let body=serde_json::to_string(&BatchDevelopmentTaskRequest{tasks:batch_items}).unwrap();let token=csrf.get();spawn_local(async move{let url=format!("/api/development/projects/{project}/tasks/batch");if let Ok((_,value))=api::<Vec<DevelopmentTaskEntry>>("POST",&url,Some(&body),Some(&token)).await{batch_tasks_text.set(String::new());notice.set(format!("{} tasks queued (runtime not connected)",value.len()));let task_url=format!("/api/development/projects/{project}/tasks");if let Ok((_,items))=api::<Vec<DevelopmentTaskEntry>>("GET",&task_url,None,None).await{tasks.set(items);}}});}>"Add All Tasks to AYRA"</button>{move||if tasks.get().is_empty(){view!{<p>"No queued tasks yet."</p>}.into_any()}else{tasks.get().into_iter().take(20).map(|task|view!{<div class="ayra-mini-task"><strong>{task.title}</strong><small>{task.status}</small></div>}).collect_view().into_any()}}</div></Show>
                 <Show when=move||active_tool.get()=="mic" fallback=||()><div class="ayra-inline-tool" role="dialog" aria-modal="true"><div class="ayra-inline-tool-head"><strong>"MIC / SPEAKER"</strong><button type="button" aria-label="Close" on:click=move |_|active_tool.set(String::new())>"×"</button></div><p>{move||if ayra_state.get()=="listening"{"Listening — speak now."}else if ayra_state.get()=="speaking"{"Speaking reply via browser."}else{"Idle — tap Mic to listen or AYRA reply will speak when available."}}</p><small>"Browser voice support is real; no fake audio state."</small></div></Show>
-                <section class="ayra-panel-output"><div class="agent-output-heading"><span>"AGENT OUTPUT"</span><small>"SYSTEM"</small></div>{move||{let mut history=messages.get().into_iter().take(20).collect::<Vec<_>>();history.reverse();let system_events=events.get();if history.is_empty()&&system_events.is_empty(){match history_status.get().as_str(){"loaded"=>view!{<p>"No agent output yet."</p>}.into_any(),"no_project"=>view!{<p>"Select a project to view conversation history."</p>}.into_any(),"error"=>view!{<p role="alert">"Conversation history unavailable. See the status message."</p>}.into_any(),_=>view!{<p>"Loading conversation history..."</p>}.into_any()}}else{view!{{history.into_iter().map(|message|{let state=if let Some(task_id)=message.task_id.as_deref(){format!("Message state: {}; task id: {}",message.state,task_id)}else{format!("Message state: {}",message.state)};let created_at=message.created_at.clone();view!{<div class="system-event"><span>"USER"</span><p>{message.user_text}</p><small>{created_at.clone()}</small></div><div class="system-event"><span>"AYRA"</span><p>{message.reply_text}</p><small>{format!("{} · {}",state,created_at)}</small></div>}}).collect_view()}{system_events.into_iter().map(|event|view!{<div class="system-event"><span>{event.kind}</span><p>{event.text}</p><small>{event.timestamp}</small></div>}).collect_view()}}.into_any()}}}</section>
+                <section class="ayra-panel-output">
+                    <div class="agent-output-heading"><span>"AGENT OUTPUT"</span><small>"SYSTEM"</small></div>
+                    {move||{
+                        let mut history=messages.get().into_iter().take(20).collect::<Vec<_>>();
+                        history.reverse();
+                        let system_events=events.get();
+                        if history.is_empty()&&system_events.is_empty()&&streaming_reply.get().is_empty(){
+                            match history_status.get().as_str(){
+                                "loaded"=>view!{<p>"No agent output yet."</p>}.into_any(),
+                                "no_project"=>view!{<p>"Select a project to view conversation history."</p>}.into_any(),
+                                "error"=>view!{<p role="alert">"Conversation history unavailable. See the status message."</p>}.into_any(),
+                                _=>view!{<p>"Loading conversation history..."</p>}.into_any()
+                            }
+                        }else{
+                            view!{
+                                {history.into_iter().map(|message|{
+                                    let state=if let Some(task_id)=message.task_id.as_deref(){format!("Message state: {}; task id: {}",message.state,task_id)}else{format!("Message state: {}",message.state)};
+                                    let created_at=message.created_at.clone();
+                                    view!{
+                                        <div class="system-event"><span>"USER"</span><p>{message.user_text}</p><small>{created_at.clone()}</small></div>
+                                        <div class="system-event"><span>"AYRA"</span><p>{message.reply_text}</p><small>{format!("{} · {}",state,created_at)}</small></div>
+                                    }
+                                }).collect_view()}
+                                {system_events.into_iter().map(|event|view!{<div class="system-event"><span>{event.kind}</span><p>{event.text}</p><small>{event.timestamp}</small></div>}).collect_view()}
+                            }.into_any()
+                        }
+                    }}
+                    <Show when=move||!streaming_reply.get().is_empty() fallback=||()>
+                        <div class="system-event" aria-live="off"><span>"AYRA"</span><p>{move||streaming_reply.get()}</p><small>"Streaming response"</small></div>
+                    </Show>
+                </section>
                 <section class="ayra-panel-command ayra-composer-card">
                     <div class="ayra-context-bar"><button type="button" title="Attach file" on:click=move |_|open_file_picker()>"+"</button><span>"🌐"</span><strong>"SOFTWARE VALA — Development #3"</strong><select aria-label="Project selector" prop:value=move||selected_project.get() on:change=move|ev|{let value=event_target_value(&ev);if value=="__create__"{project_create_open.set(true);}else{selected_project.set(value.clone());messages.set(Vec::new());events.set(Vec::new());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_selected_project",&value);}load_project();}}><option value="">"Project"</option>{move||projects.get().into_iter().map(|project|view!{<option value={project.id.clone()}>{project.name}</option>}).collect_view()}<option value="__create__">"Create project…"</option></select></div>
                     <textarea id="ayra-task-input" class="ayra-composer-input" aria-label="Message AYRA" on:focus=move |_|voice_target.set("composer".to_owned()) placeholder="Message AYRA..." prop:value=move||task_title.get() on:input=move|ev|task_title.set(event_target_value(&ev)) on:keydown=move|ev|{if ev.key()=="Enter"&&!ev.shift_key(){ev.prevent_default();queue_task_callback.run(());}}></textarea>

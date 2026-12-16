@@ -85,4 +85,214 @@ pub struct AyraMessageResponse { pub message_id: String, pub detected_lang: Stri
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AyraMessageEntry { pub id: String, pub project_id: String, pub input_mode: String, pub user_text: String, pub detected_lang: String, pub translated_text: String, pub reply_text: String, pub reply_lang: String, pub state: String, pub task_id: Option<String>, pub note: Option<String>, pub created_at: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AyraStatusResponse { pub llm_runtime: String, pub translation_engine: String, pub voice_frontend: String, pub voice_listen: String, pub voice_speak: String, pub agent_runtime: String, pub note: String }
+pub struct AyraStatusResponse {
+    pub llm_runtime: String,
+    pub translation_engine: String,
+    pub voice_frontend: String,
+    pub voice_listen: String,
+    pub voice_speak: String,
+    pub agent_runtime: String,
+    pub note: String,
+    pub default_active_provider: LlmProvider,
+    pub providers: LlmProviderStatuses,
+    pub avatar: AvatarServiceStatuses,
+    pub image_configured: bool,
+    pub look_generation_available: bool,
+    pub default_image_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmProvider {
+    Gemini,
+    #[serde(rename = "openai")]
+    OpenAi,
+    Ollama,
+    #[serde(rename = "custom_openai_compatible")]
+    CustomOpenAiCompatible,
+    Groq,
+    #[serde(rename = "deepseek")]
+    DeepSeek,
+    #[serde(rename = "huggingface")]
+    HuggingFace,
+    #[serde(rename = "openrouter")]
+    OpenRouter,
+    Nvidia,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatRole { User, Assistant }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentChatTurn { pub role: ChatRole, pub content: String }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlazerPreset { IvorySilkBlazer, ChampagneCreamBlazer, IcePearlBlazer, BlushSandBlazer, SkyMistBlazer }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BunHairstyle { NeatLowBun, SoftChignonBun, SleekHighBun, PolishedSideBun }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AvatarLook { pub blazer: BlazerPreset, pub hairstyle: BunHairstyle }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Impression { FriendlyWarm, CharmingEager, LightWittyBanter, PlayfulTeaseSafe, ConfidentExecutive }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentStyle { NeutralEnglish, IndianEnglish, AmericanEnglish, BritishEnglish, NaturalHindi, HinglishFriendly }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AvatarMode { TalkClip, LiveWebRtc }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentChatRequest {
+    pub message: String,
+    #[serde(default)]
+    pub history: Vec<AgentChatTurn>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub provider: Option<LlmProvider>,
+    pub model: Option<String>,
+    pub blazer: Option<BlazerPreset>,
+    pub hairstyle: Option<BunHairstyle>,
+    pub impression: Option<Impression>,
+    pub accent: Option<AccentStyle>,
+    pub mode: Option<AvatarMode>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentChatResponse {
+    pub reply_text: String,
+    pub talk_id: Option<String>,
+    pub status: String,
+    pub provider: LlmProvider,
+    pub model: String,
+    pub look: AvatarLook,
+    pub image_url: Option<String>,
+    pub impression: Impression,
+    pub movement: String,
+    pub accent: AccentStyle,
+    pub voice_id: String,
+    pub result_url: Option<String>,
+    pub avatar_error: Option<String>,
+    pub task_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderAvailability { pub provider: LlmProvider, pub configured: bool }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentStatusResponse {
+    pub default_provider: LlmProvider,
+    pub providers: Vec<ProviderAvailability>,
+    pub avatar_video_configured: bool,
+    pub avatar_stream_configured: bool,
+    pub avatar_image_configured: bool,
+    pub default_image_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderRuntimeStatus {
+    pub configured: bool,
+    pub status: String,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LlmProviderStatuses {
+    pub ollama: ProviderRuntimeStatus,
+    pub gemini: ProviderRuntimeStatus,
+    pub openai: ProviderRuntimeStatus,
+    pub deepseek: ProviderRuntimeStatus,
+    pub groq: ProviderRuntimeStatus,
+    pub huggingface: ProviderRuntimeStatus,
+    pub openrouter: ProviderRuntimeStatus,
+    pub nvidia: ProviderRuntimeStatus,
+    pub custom_openai_compatible: ProviderRuntimeStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AvatarServiceStatus {
+    pub configured: bool,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AvatarServiceStatuses {
+    pub did: AvatarServiceStatus,
+    pub elevenlabs: AvatarServiceStatus,
+    pub murf: AvatarServiceStatus,
+    pub ideogram: AvatarServiceStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AyraDevelopmentStatus {
+    pub default_active_provider: LlmProvider,
+    pub providers: LlmProviderStatuses,
+    pub avatar: AvatarServiceStatuses,
+    pub image_configured: bool,
+    pub look_generation_available: bool,
+    pub default_image_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetAyraProviderRequest {
+    pub provider: LlmProvider,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetAyraProviderResponse {
+    pub active_provider: LlmProvider,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AvatarTalkRequest {
+    pub text: String,
+    pub voice: Option<String>,
+    pub look: Option<AvatarLook>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AvatarTalkResponse {
+    pub talk_id: String,
+    pub status: String,
+    pub result_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TalkStatusResponse { pub talk_id: String, pub status: String, pub result_url: Option<String> }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StreamSessionRequest {
+    pub blazer: Option<BlazerPreset>,
+    pub hairstyle: Option<BunHairstyle>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StreamSessionResponse {
+    pub stream_id: String,
+    pub session_id: String,
+    pub offer: serde_json::Value,
+    pub ice_servers: Vec<serde_json::Value>,
+    pub image_url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StreamSdpRequest { pub stream_id: String, pub session_id: String, pub answer: serde_json::Value }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StreamIceRequest { pub stream_id: String, pub session_id: String, pub candidate: Option<serde_json::Value> }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StreamSpeakRequest {
+    pub stream_id: String,
+    pub session_id: String,
+    pub text: String,
+    pub accent: Option<AccentStyle>,
+}

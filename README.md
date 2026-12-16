@@ -14,12 +14,37 @@ The first Super Admin is created once through `POST /api/auth/setup`. The server
 
 ## Runtime checks
 
-CEO status is determined from real probes. Ollama uses `AYRA_OLLAMA_URL` and `AYRA_OLLAMA_MODEL`; `AYRAAI_OPENHANDS_URL`, `AYRAAI_AGENT_ZERO_URL`, and `AYRAAI_BROWSER_URL` configure optional endpoints. Missing configuration is reported as `not_configured`; failed probes are `unavailable`.
+CEO status is determined from real probes. Its Ollama probe uses `AYRA_OLLAMA_URL` (the legacy `AYRAAI_OLLAMA_URL` name is also accepted); Ayra chat uses `AYRA_OLLAMA_URL` and `AYRA_OLLAMA_MODEL`. `AYRAAI_OPENHANDS_URL`, `AYRAAI_AGENT_ZERO_URL`, and `AYRAAI_BROWSER_URL` configure optional endpoints. Missing configuration is reported as `not_configured`; failed probes are `unavailable`.
+
+AYRA chat uses the configured local Ollama model by default. The authenticated `/api/development/projects/{project_id}/ayra/messages/stream` endpoint streams reply text over SSE and persists the completed conversation using the existing session and CSRF checks. Queued tasks are not executed by chat.
+
+## Ayra Avatar Agent
+
+The authenticated `/ayra-agent` page provides the light-blazer/bun look presets, impression and accent controls, provider selection, Talk Clip polling, and a live WebRTC stream client. Its API uses the existing Super Admin session cookie and requires the CSRF token for every state-changing request:
+
+- `GET /api/agent/status`
+- `GET /api/development/ayra/status` reports the active provider and configured/unavailable LLM and avatar services.
+- `POST /api/development/ayra/provider` saves a configured provider choice for the authenticated admin.
+- `POST /api/development/ayra/avatar/talk` and `GET /api/development/ayra/avatar/talk/{talk_id}` create and poll real D-ID videos.
+- `POST /api/chat`
+- `GET /api/talk-status/{talk_id}`
+- `POST /api/stream/session`, `/api/stream/sdp`, `/api/stream/ice`, `/api/stream/speak`
+- `DELETE /api/stream/session/{stream_id}` to release a live stream
+
+Ollama (`qwen2.5:14b-instruct-q4_K_M`) is the default when reachable; if it is unavailable, AYRA selects the first configured provider. Supported providers are Ollama, Gemini, OpenAI, DeepSeek, Groq, Hugging Face, OpenRouter, NVIDIA, and custom OpenAI-compatible endpoints. `FALLBACK_LLM_PROVIDER` is optional. A request may choose a provider/model but cannot supply an arbitrary provider URL. Provider selections made in the UI are saved server-side and in browser storage. Ollama supports the current `AYRA_OLLAMA_URL` / `AYRA_OLLAMA_MODEL` names as compatibility fallbacks.
+
+Task queueing occurs only for explicit requests such as `Please add a task: verify the project`; the task is attached to the authenticated owner's selected (or first available) project. Queueing does not imply execution; the task runner must be configured separately. Conversation memory is limited to the authenticated owner and an owner-verified selected project.
+
+Talking video and WebRTC require `DID_API_KEY` and a publicly accessible HTTPS image URL. `AVATAR_API_KEY` is accepted only as a legacy compatibility alias. When the D-ID key is missing, the D-ID endpoints return HTTP 503 with the exact required environment variable and runtime file path. `LOOK_{BLAZER}_{BUN}_URL` has priority over `LOOK_{BLAZER}_URL`, which has priority over `AVATAR_IMAGE_URL`; these URLs are image mappings, not generated wardrobe assets. Accent-specific `VOICE_*_ID` values override `AVATAR_VOICE_ID`. Missing configuration is reported as unavailable; secrets and fake image URLs are never returned as ready.
+
+The backend optionally loads `.env` at startup. Use `.env.example` for variable names only; never commit real credentials. Production should keep secrets in the protected systemd environment file (`/etc/ayraai/backend.env`) and bind the backend to loopback behind Nginx. `AYRA_CORS_ALLOWED_ORIGINS` is an exact comma-separated origin allowlist; it is empty by default for same-origin deployment.
 
 ## Build
 
 ```sh
 cargo test --workspace
+cargo check --workspace
+cargo check -p ayraai-frontend --target wasm32-unknown-unknown
 cargo build --release -p ayraai-backend
 cd frontend && trunk build --release --no-sri
 ```

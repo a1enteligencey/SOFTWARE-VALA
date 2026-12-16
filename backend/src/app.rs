@@ -1,13 +1,13 @@
 use crate::{auth, state::AppState};
 use argon2::{Argon2, PasswordHasher};
 use argon2::password_hash::{rand_core::OsRng, SaltString};
-use axum::{extract::{Path, Query, State}, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::{get, post}, Json, Router};
+use axum::{extract::{Path, Query, State}, http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode}, response::IntoResponse, routing::{get, post}, Json, Router};
 use ayraai_shared::{ApiError, ApprovalEntry, AuditLogEntry, CeoOverviewResponse, CeoRegistryEntry, CeoRegistryRequest, CreateApprovalRequest, CreateTenantRequest, CreateUserRequest, DecisionRequest, HealthResponse, OverviewResponse, RegistryCounts, SetupStatus, TenantEntry, UserEntry};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
-use tower_http::trace::TraceLayer;
+use tower_http::{cors::{AllowOrigin, CorsLayer}, trace::TraceLayer};
 use uuid::Uuid;
 
 fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<ApiError>) { (status, Json(ApiError { error: message.to_owned() })) }
@@ -118,7 +118,11 @@ async fn registry_entry(state: &AppState, kind: &str, name: &str) -> Result<CeoR
 }
 
 async fn refresh_ceo(state: &AppState) -> Result<(), (StatusCode, Json<ApiError>)> {
-    let ollama_url = std::env::var("AYRAAI_OLLAMA_URL").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "http://127.0.0.1:11434".to_owned());
+    let ollama_url = std::env::var("AYRA_OLLAMA_URL")
+        .or_else(|_| std::env::var("AYRAAI_OLLAMA_URL"))
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:11434".to_owned());
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(4)).build().map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR,"runtime checker unavailable"))?;
     let (ollama_status, ollama_notes) = match client.get(format!("{}/api/tags",ollama_url.trim_end_matches('/'))).send().await {
         Ok(r) if r.status().is_success() => {
@@ -214,6 +218,22 @@ async fn create_user(State(state): State<AppState>, headers: HeaderMap, Json(req
 
 async fn not_implemented() -> impl IntoResponse {(StatusCode::NOT_IMPLEMENTED,Json(json!({"status":"not implemented yet"})))}
 
+fn cors_layer() -> CorsLayer {
+    let origins = std::env::var("AYRA_CORS_ALLOWED_ORIGINS").unwrap_or_default();
+    let mut allowed = Vec::new();
+    for origin in origins.split(',').map(str::trim).filter(|origin| !origin.is_empty()) {
+        match origin.parse::<HeaderValue>() {
+            Ok(value) => allowed.push(value),
+            Err(_) => tracing::warn!("ignoring invalid AYRA_CORS_ALLOWED_ORIGINS entry"),
+        }
+    }
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(allowed))
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::ACCEPT, header::CONTENT_TYPE, header::ORIGIN, header::AUTHORIZATION, HeaderName::from_static("x-csrf-token")])
+        .allow_credentials(true)
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health",get(health)).route("/api/auth/status",get(setup_status)).route("/api/auth/csrf",get(auth::csrf_with_cookie)).route("/api/auth/setup",post(auth::setup)).route("/api/auth/login",post(auth::login)).route("/api/auth/logout",post(auth::logout)).route("/api/auth/me",get(auth::me))
@@ -223,7 +243,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ceo/overview",get(ceo_overview)).route("/api/ceo/refresh-checks",post(ceo_refresh)).route("/api/ceo/registry",get(ceo_registry).post(ceo_registry_upsert))
         .route("/api/super-admin/tenants",get(tenants).post(create_tenant)).route("/api/super-admin/users",get(users).post(create_user))
         .route("/api/ceo",get(not_implemented)).route("/api/development",get(not_implemented)).route("/api/factory",get(not_implemented)).route("/api/marketplace",get(not_implemented)).route("/api/leads",get(not_implemented)).route("/api/support",get(not_implemented))
-        .with_state(state.clone()).merge(crate::development::router(state.clone())).merge(crate::ayra::router(state.clone())).merge(crate::panel::router(state)).layer(TraceLayer::new_for_http())
+        .with_state(state.clone()).merge(crate::development::router(state.clone())).merge(crate::ayra::router(state.clone())).merge(crate::agent::router(state.clone())).merge(crate::panel::router(state))
+        .layer(cors_layer()).layer(TraceLayer::new_for_http())
 }
 
 #[cfg(test)]

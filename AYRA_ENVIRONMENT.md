@@ -8,7 +8,8 @@ Last live verification: 2026-12-16.
 
 - VPS account is managed in the Hostinger hPanel.
 - VPS hostname: `srv2278156`; public IPv4: `191.215.52.99`.
-- The Hostinger panel is signed in in the shared VS Code browser. The Web console launcher is visible. The VNC terminal itself was not reopened during this verification; direct shell access to the live VPS was confirmed.
+- The Hostinger panel is signed in in the shared VS Code browser. The Web console launcher is visible; the launcher did not open a terminal during this verification.
+- The agent workspace itself is on this live VPS. `ayraai-backend` is active and `/api/health` returned healthy during the current verification.
 
 ## GitHub
 
@@ -39,6 +40,13 @@ Last live verification: 2026-12-16.
 - The Ollama service is active; `/api/tags` contains `qwen2.5:14b-instruct-q4_K_M`.
 - Configuration names are `AYRA_OLLAMA_URL` and `AYRA_OLLAMA_MODEL`.
 - These names are aligned in backend code, `/etc/ayraai/backend.env`, and `README.md`.
+
+## Ayra Avatar Agent
+
+- Provider and avatar credentials belong only in the protected runtime environment file (`/etc/ayraai/backend.env`); do not store them in the repository or this note.
+- The live service reports Ollama connected with `qwen2.5:14b-instruct-q4_K_M` as the active provider; its `AYRA_OLLAMA_URL` and `AYRA_OLLAMA_MODEL` variables are supported. Gemini, OpenAI, DeepSeek, Groq, Hugging Face, OpenRouter, NVIDIA, and custom-compatible provider credentials are currently unavailable.
+- The live static portrait is configured at `https://ayraai.tech/ayra-portrait.png`. D-ID, ElevenLabs, Murf, and Ideogram are unavailable. Talking video/WebRTC and generated wardrobe looks therefore remain unavailable; D-ID endpoints return an honest HTTP 503 until `DID_API_KEY` is configured in the protected runtime file. `AVATAR_API_KEY` remains a legacy alias.
+- Safe variable names and empty examples are documented in `.env.example`; never add real values here.
 
 ## Browser session and maintenance
 

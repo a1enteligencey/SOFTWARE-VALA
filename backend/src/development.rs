@@ -346,11 +346,11 @@ async fn create_task(
     let description = req.description.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(|v| v.chars().take(4000).collect::<String>());
     let id = Uuid::new_v4().to_string();
     let timestamp = now();
-    sqlx::query("INSERT INTO tasks(id,project_id,title,description,status,note,created_by,created_at,updated_at) VALUES (?, ?, ?, ?, 'queued', 'agent runtime not connected (Ollama unavailable)', ?, ?, ?)")
+    sqlx::query("INSERT INTO tasks(id,project_id,title,description,status,note,created_by,created_at,updated_at) VALUES (?, ?, ?, ?, 'queued', 'Queued; execution requires an available task runner.', ?, ?, ?)")
         .bind(&id).bind(&project_id).bind(title).bind(description.as_deref()).bind(&actor.email).bind(&timestamp).bind(&timestamp).execute(&state.db).await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     audit(&state, "task.queued", &actor.email, Some(&format!("project={project_id} task={id} title={title}"))).await;
-    Ok((StatusCode::CREATED, Json(DevelopmentTaskEntry { id, project_id, title:title.to_owned(), description, status:"queued".to_owned(), note:Some("agent runtime not connected (Ollama unavailable)".to_owned()), scheduled_for:None, created_at:timestamp.clone(), updated_at:timestamp })))
+    Ok((StatusCode::CREATED, Json(DevelopmentTaskEntry { id, project_id, title:title.to_owned(), description, status:"queued".to_owned(), note:Some("Queued; execution requires an available task runner.".to_owned()), scheduled_for:None, created_at:timestamp.clone(), updated_at:timestamp })))
 }
 
 async fn list_tasks(
@@ -451,7 +451,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
         let task: DevelopmentTaskEntry = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
         assert_eq!(task.status, "queued");
-        assert!(task.note.unwrap().contains("Ollama unavailable"));
+        assert!(task.note.unwrap().contains("requires an available task runner"));
 
         let response = app.clone().oneshot(request(Method::GET, &format!("/api/development/projects/{}/tasks", project.id), Some(&owner), false, Body::empty())).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
