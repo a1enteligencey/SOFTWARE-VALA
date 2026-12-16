@@ -361,7 +361,7 @@ th { color:var(--muted); font-size:10px; letter-spacing:.08em; text-transform:up
 .ayra-mini-task strong { font-size:10px; }
 .ayra-mini-task small { color:var(--success); }
 .ayra-panel-top::after { content:''; position:absolute; z-index:2; inset:0; pointer-events:none; background:linear-gradient(120deg,rgba(255,225,198,.035),transparent 38%,rgba(99,102,241,.025)); }
-.ayra-panel-top .ayra-avatar-video { filter:saturate(.82) contrast(.96) brightness(.92); transform:rotate(-0.35deg) scale(1.012); transform-origin:center center; }
+.ayra-panel-top .ayra-avatar-video { filter:saturate(.72) contrast(1.04) brightness(.88); transform:scale(1.012); transform-origin:center center; }
 @media (max-width:899px) { .ayra-action-row button { min-height:44px; } .ayra-inline-tool { bottom:178px; max-height:220px; } }
 
 
@@ -373,3 +373,7 @@ th { color:var(--muted); font-size:10px; letter-spacing:.08em; text-transform:up
 .ayra-vault-row small,.ayra-vault-row span,.ayra-vault-row code { color:var(--subtext); font-size:9px; }
 .ayra-vault-row button,.ayra-memory-row button { min-height:44px; border:1px solid var(--border); border-radius:8px; background:var(--card); color:var(--text); }
 .ayra-inline-tool textarea { width:100%; min-height:66px; resize:vertical; border:1px solid var(--border); border-radius:9px; background:var(--card); color:var(--text); padding:8px; font-size:11px; }
+
+.ayra-count-badge { position:absolute; right:-5px; top:-5px; min-width:18px; height:18px; display:grid; place-items:center; border-radius:50%; background:var(--cyan); color:#041116; font-size:9px; }
+.ayra-action-row button { position:relative; }
+.ayra-inline-tool { max-height:260px; }
