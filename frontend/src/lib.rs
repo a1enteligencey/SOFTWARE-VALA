@@ -207,6 +207,42 @@ fn AyraAvatarVideo(class: &'static str) -> impl IntoView {
 }
 
 #[component]
+fn AyraActionIcon(kind: &'static str) -> impl IntoView {
+    match kind {
+        "key" => view! {
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="7.5" cy="15.5" r="4.5"/>
+                <path d="m21 2-9.6 9.6"/>
+                <path d="m15.7 7.3 3 3"/>
+                <path d="m18.7 4.3 3 3"/>
+            </svg>
+        }.into_any(),
+        "brain" => view! {
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 5a3 3 0 0 0-5.8 1A3.5 3.5 0 0 0 4 12a3.2 3.2 0 0 0 2.5 5.3A3 3 0 0 0 12 17"/>
+                <path d="M12 5a3 3 0 0 1 5.8 1A3.5 3.5 0 0 1 20 12a3.2 3.2 0 0 1-2.5 5.3A3 3 0 0 1 12 17"/>
+                <path d="M12 5v13"/>
+                <path d="M8 9v1M16 9v1M8 14v1M16 14v1"/>
+            </svg>
+        }.into_any(),
+        "task" => view! {
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="2"/>
+                <path d="m8 12 2.5 2.5L16 9"/>
+            </svg>
+        }.into_any(),
+        "mic" => view! {
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="9" y="2" width="6" height="12" rx="3"/>
+                <path d="M5 10a7 7 0 0 0 14 0"/>
+                <path d="M12 17v5M8 22h8"/>
+            </svg>
+        }.into_any(),
+        _ => view! {}.into_any(),
+    }
+}
+
+#[component]
 fn SharedAyraPanel(csrf: RwSignal<String>, robot: bool) -> impl IntoView {
     let _ = robot;
     let active=RwSignal::new(String::new());
@@ -253,10 +289,10 @@ fn SharedAyraPanel(csrf: RwSignal<String>, robot: bool) -> impl IntoView {
                 <div class="shared-ayra-identity">{if robot { view! { <img class="shared-ceo-portrait" src="/ayra-ceo-portrait.jpg" alt="AYRA CEO robotic portrait"/> }.into_any() } else { view! { <AyraAvatarVideo class="shared-ayra-video"/> }.into_any() }}</div>
             </section>
             <section class="ayra-action-row" aria-label="AYRA quick actions">
-                <button type="button" title="Key" class={move||if active.get()=="key"{"ayra-tool-active"}else{""}} on:click=move |_|{active.set("key".to_owned());load_keys();}><span>"🗝"</span><small>"Key"</small>{move||if key_count.get()>0{view!{<b class="ayra-count-badge">{key_count.get()}</b>}.into_any()}else{view!{}.into_any()}}</button>
-                <button type="button" title="Brain" class={move||if active.get()=="brain"{"ayra-tool-active"}else{""}} on:click=move |_|{active.set("brain".to_owned());load_memories();}><span>"🧠"</span><small>"Brain"</small></button>
-                <button type="button" title="Task" class={move||if active.get()=="task"{"ayra-tool-active"}else{""}} on:click=move |_|active.set("task".to_owned())><span>"☑"</span><small>"Task"</small></button>
-                <button type="button" title="Mic" class={move||if active.get()=="mic"{"ayra-tool-active"}else{""}} on:click=move |_|{active.set("mic".to_owned());start_mic();}><span>"🎙"</span><small>{move||mic_state.get()}</small></button>
+                <button type="button" title="Key" class={move||if active.get()=="key"{"ayra-tool-active"}else{""}} on:click=move |_|{active.set("key".to_owned());load_keys();}><span class="quick-action-icon" aria-hidden="true"><AyraActionIcon kind="key"/></span><small>"Key"</small>{move||if key_count.get()>0{view!{<b class="ayra-count-badge">{key_count.get()}</b>}.into_any()}else{view!{}.into_any()}}</button>
+                <button type="button" title="Brain" class={move||if active.get()=="brain"{"ayra-tool-active"}else{""}} on:click=move |_|{active.set("brain".to_owned());load_memories();}><span class="quick-action-icon" aria-hidden="true"><AyraActionIcon kind="brain"/></span><small>"Brain"</small></button>
+                <button type="button" title="Task" class={move||if active.get()=="task"{"ayra-tool-active"}else{""}} on:click=move |_|active.set("task".to_owned())><span class="quick-action-icon" aria-hidden="true"><AyraActionIcon kind="task"/></span><small>"Task"</small></button>
+                <button type="button" title="Mic" class={move||if active.get()=="mic"{"ayra-tool-active"}else{""}} on:click=move |_|{active.set("mic".to_owned());start_mic();}><span class="quick-action-icon" aria-hidden="true"><AyraActionIcon kind="mic"/></span><small>{move||mic_state.get()}</small></button>
             </section>
             <Show when=move||active.get()=="key" fallback=||()><div class="ayra-inline-tool" role="dialog"><div class="ayra-inline-tool-head"><strong>"KEY VAULT"</strong><button type="button" aria-label="Close" on:click=move |_|active.set(String::new())>"×"</button></div><button type="button" class="ayra-inline-action" on:click=move |_|{let _=web_sys::window().and_then(|w|w.location().set_href("/development").ok());}>"Open Key setup in Development"</button>{move||keys.get().into_iter().map(|key|view!{<div class="ayra-vault-row"><strong>{key.label}</strong><small>{key.key_type}</small><code>{key.password_masked}</code></div>}).collect_view()}</div></Show>
             <Show when=move||active.get()=="brain" fallback=||()><div class="ayra-inline-tool" role="dialog"><div class="ayra-inline-tool-head"><strong>"BRAIN / MEMORY"</strong><button type="button" aria-label="Close" on:click=move |_|active.set(String::new())>"×"</button></div><p>"Memories saved for AYRA context. Full Ollama brain status is shown on Development."</p><textarea aria-label="Memory text" placeholder="Add memory..." prop:value=move||memory_text.get() on:input=move|ev|memory_text.set(event_target_value(&ev))></textarea><button type="button" class="ayra-inline-action" on:click=move |_|{let body=serde_json::to_string(&CreateAyraMemoryRequest{content:memory_text.get(),category:None,project_id:None}).unwrap();let token=csrf.get();spawn_local(async move{if let Ok((_,item))=api::<AyraMemoryEntry>("POST","/api/development/memory",Some(&body),Some(&token)).await{memory_text.set(String::new());memories.update(|items|items.insert(0,item));}});}>"Save memory"</button>{move||memories.get().into_iter().map(|memory|view!{<div class="ayra-memory-row"><p>{memory.content}</p></div>}).collect_view()}<button type="button" class="ayra-inline-action" on:click=move |_|{let offset=memory_offset.get();spawn_local(async move{if let Ok((_,value))=api::<Vec<AyraMemoryEntry>>("GET",&format!("/api/development/memory?limit=100&offset={offset}"),None,None).await{memories.update(|items|items.extend(value));memory_offset.set(offset+100);}});}>"Load more"</button></div></Show>
@@ -439,10 +475,10 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
                     <AyraAvatarVideo class="ayra-development-video"/>
                 </section>
                 <section class="ayra-action-row" aria-label="AYRA quick actions">
-                    <button type="button" title="Key" class={move||if active_tool.get()=="key"{"ayra-tool-active"}else{""}} on:click=move |_|{active_tool.set("key".to_owned());spawn_local(async move{if let Ok((_,value))=api::<Vec<AyraKeyEntry>>("GET","/api/development/keys",None,None).await{keys.set(value);}else{notice.set("Key vault could not be loaded".to_owned());}});}><span>"🗝"</span><small>"Key"</small>{move||if key_count.get()>0{view!{<b class="ayra-count-badge">{key_count.get()}</b>}.into_any()}else{view!{}.into_any()}}</button>
-                    <button type="button" title="Brain" class={move||if active_tool.get()=="brain"{"ayra-tool-active"}else{""}} on:click=move |_|{active_tool.set("brain".to_owned());spawn_local(async move{if let Ok((_,value))=api::<Vec<AyraMemoryEntry>>("GET","/api/development/memory?limit=100&offset=0",None,None).await{memories.set(value);}else{notice.set("Memory could not be loaded".to_owned());}});}><span>"🧠"</span><small>"Brain"</small></button>
-                    <button type="button" title="Task" class={move||if active_tool.get()=="task"{"ayra-tool-active"}else{""}} on:click=move |_|{active_tool.set("task".to_owned());if let Some(input)=web_sys::window().and_then(|w|w.document()).and_then(|d|d.get_element_by_id("ayra-task-input")).and_then(|e|e.dyn_into::<web_sys::HtmlInputElement>().ok()){let _=input.focus();}}><span>"☑"</span><small>"Task"</small></button>
-                    <button type="button" title="Mic" class={move||if active_tool.get()=="mic"||ayra_state.get()=="listening"{"ayra-tool-active"}else{""}} on:click=move |_|{active_tool.set("mic".to_owned());start_voice();}><span>"🎙"</span><small>{move||if ayra_state.get()=="listening"{"Listening"}else if ayra_state.get()=="speaking"{"Speaking"}else{"Mic"}}</small></button>
+                    <button type="button" title="Key" class={move||if active_tool.get()=="key"{"ayra-tool-active"}else{""}} on:click=move |_|{active_tool.set("key".to_owned());spawn_local(async move{if let Ok((_,value))=api::<Vec<AyraKeyEntry>>("GET","/api/development/keys",None,None).await{keys.set(value);}else{notice.set("Key vault could not be loaded".to_owned());}});}><span class="quick-action-icon" aria-hidden="true"><AyraActionIcon kind="key"/></span><small>"Key"</small>{move||if key_count.get()>0{view!{<b class="ayra-count-badge">{key_count.get()}</b>}.into_any()}else{view!{}.into_any()}}</button>
+                    <button type="button" title="Brain" class={move||if active_tool.get()=="brain"{"ayra-tool-active"}else{""}} on:click=move |_|{active_tool.set("brain".to_owned());spawn_local(async move{if let Ok((_,value))=api::<Vec<AyraMemoryEntry>>("GET","/api/development/memory?limit=100&offset=0",None,None).await{memories.set(value);}else{notice.set("Memory could not be loaded".to_owned());}});}><span class="quick-action-icon" aria-hidden="true"><AyraActionIcon kind="brain"/></span><small>"Brain"</small></button>
+                    <button type="button" title="Task" class={move||if active_tool.get()=="task"{"ayra-tool-active"}else{""}} on:click=move |_|{active_tool.set("task".to_owned());if let Some(input)=web_sys::window().and_then(|w|w.document()).and_then(|d|d.get_element_by_id("ayra-task-input")).and_then(|e|e.dyn_into::<web_sys::HtmlInputElement>().ok()){let _=input.focus();}}><span class="quick-action-icon" aria-hidden="true"><AyraActionIcon kind="task"/></span><small>"Task"</small></button>
+                    <button type="button" title="Mic" class={move||if active_tool.get()=="mic"||ayra_state.get()=="listening"{"ayra-tool-active"}else{""}} on:click=move |_|{active_tool.set("mic".to_owned());start_voice();}><span class="quick-action-icon" aria-hidden="true"><AyraActionIcon kind="mic"/></span><small>{move||if ayra_state.get()=="listening"{"Listening"}else if ayra_state.get()=="speaking"{"Speaking"}else{"Mic"}}</small></button>
                 </section>
                 <Show when=move||active_tool.get()=="key" fallback=||()><div class="ayra-inline-tool" role="dialog"><div class="ayra-inline-tool-head"><strong>"KEY VAULT"</strong><button type="button" aria-label="Close" on:click=move |_|active_tool.set(String::new())>"×"</button></div><button type="button" class="ayra-inline-action" on:click=move |_|key_form_open.update(|v|*v=!*v)>"+ Add more"</button>
                     {move||keys.get().into_iter().map(|key|{let key_id=key.id.clone();let key_id_delete=key.id.clone();view!{<div class="ayra-vault-row"><strong>{key.label.clone()}</strong><small>{key.key_type.clone()}</small><span>{key.username.clone().unwrap_or_else(||key.url.clone().unwrap_or_else(||"—".to_owned()))}</span><code>{key.password_masked.clone()}</code><button type="button" title="Reveal key" on:click=move |_|{let id=key_id.clone();let token=csrf.get();spawn_local(async move{let url=format!("/api/development/keys/{id}/reveal");if let Ok((_,revealed))=api::<AyraKeyReveal>("GET",&url,None,Some(&token)).await{notice.set(format!("Key revealed explicitly: {}",revealed.password));if let Some(window)=web_sys::window(){if let Ok(navigator)=js_sys::Reflect::get(&window,&"navigator".into()){if let Ok(clipboard)=js_sys::Reflect::get(&navigator,&"clipboard".into()){if let Ok(write)=js_sys::Reflect::get(&clipboard,&"writeText".into()){if let Ok(write)=write.dyn_into::<js_sys::Function>(){let _=write.call1(&clipboard,&revealed.password.into());}}}}}}});}>"Reveal"</button><button type="button" title="Delete key" on:click=move |_|{let id=key_id_delete.clone();let token=csrf.get();spawn_local(async move{let url=format!("/api/development/keys/{id}");if let Ok((_,value))=api::<serde_json::Value>("DELETE",&url,Some("{}"),Some(&token)).await{let _=value; if let Ok((_,items))=api::<Vec<AyraKeyEntry>>("GET","/api/development/keys",None,None).await{key_count.set(items.len());keys.set(items);}}});}>"Delete"</button></div>}}).collect_view()}

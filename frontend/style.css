@@ -293,6 +293,8 @@ th { color:var(--muted); font-size:10px; letter-spacing:.08em; text-transform:up
 .ayra-action-row button { height:36px; display:flex; align-items:center; justify-content:center; gap:6px; border:1px solid var(--border); border-radius:9px; background:var(--card); color:var(--text); }
 .ayra-action-row button:hover { background:var(--hover); border-color:rgba(34,211,238,.35); }
 .ayra-action-row button span { font-size:18.2px; }
+.ayra-action-row .quick-action-icon { width:18.2px; height:18.2px; display:inline-flex; flex:0 0 auto; }
+.ayra-action-row .quick-action-icon svg { width:100%; height:100%; display:block; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
 .ayra-action-row button small { font-size:10px; color:var(--subtext); }
 .shared-ayra-output,.ayra-panel-output { min-height:90px; overflow:auto; }
 .ayra-composer-card { display:flex; flex-direction:column; gap:7px; margin:8px 10px 10px; border:1px solid var(--border); border-radius:14px; background:rgba(21,31,51,.92); overflow:hidden; }
