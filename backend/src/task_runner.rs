@@ -260,6 +260,9 @@ fn parse_task_result(content: &str) -> Result<TaskResult, String> {
         }
         result.result = result.note.trim().to_owned();
     }
+    if result.note.trim() == EXTERNAL_ACTION_NOTE {
+        result.status = ResultStatus::Failed;
+    }
     result.result = clip(result.result.trim(), 12000);
     result.note = clip(result.note.trim(), 1000);
     Ok(result)
@@ -633,6 +636,11 @@ mod tests {
         assert!(matches!(parsed.status, ResultStatus::Failed));
         assert_eq!(parsed.result, EXTERNAL_ACTION_NOTE);
         assert_eq!(parsed.note, EXTERNAL_ACTION_NOTE);
+        let misclassified = parse_task_result(&format!(
+            r#"{{"result":"I cannot perform this action.","status":"completed","note":"{EXTERNAL_ACTION_NOTE}"}}"#
+        ))
+        .unwrap();
+        assert!(matches!(misclassified.status, ResultStatus::Failed));
         assert!(parse_task_result(r#"{"result":"","status":"failed","note":""}"#).is_err());
     }
 
