@@ -429,90 +429,12 @@ fn AyraAvatarVideo(
     class: &'static str,
     state: RwSignal<String>,
     mouth_pulse: RwSignal<bool>,
-    #[prop(optional)] motion_enabled: bool,
-    #[prop(optional)] notice: Option<RwSignal<String>>,
 ) -> impl IntoView {
-    let motion_video = NodeRef::<leptos::html::Video>::new();
-    let motion_playing = RwSignal::new(false);
-    let motion_video_ref = motion_video;
-    let motion_state = state;
-    let motion_playing_state = motion_playing;
-    let motion_notice = notice;
-
-    Effect::new(move |_| {
-        if !motion_enabled {
-            return;
-        }
-
-        let is_speaking = motion_state.get().eq_ignore_ascii_case("speaking");
-        let Some(video) = motion_video_ref.get() else {
-            return;
-        };
-
-        if !is_speaking {
-            pause_avatar_motion_video(&video, motion_notice);
-            if video.ready_state() > 0 {
-                video.set_current_time(0.0);
-            }
-            motion_playing_state.set(false);
-            return;
-        }
-
-        let reduced_motion = web_sys::window()
-            .and_then(|window| window.match_media("(prefers-reduced-motion: reduce)").ok().flatten())
-            .is_some_and(|preference| preference.matches());
-        if reduced_motion {
-            pause_avatar_motion_video(&video, motion_notice);
-            motion_playing_state.set(false);
-            return;
-        }
-
-        video.set_muted(true);
-        match video.play() {
-            Ok(play_promise) => {
-                let video = video.clone();
-                let state = motion_state;
-                let playing = motion_playing_state;
-                let notice = motion_notice;
-                spawn_local(async move {
-                    if JsFuture::from(play_promise).await.is_ok()
-                        && state.get().eq_ignore_ascii_case("speaking")
-                    {
-                        playing.set(true);
-                    } else {
-                        pause_avatar_motion_video(&video, notice);
-                        if video.ready_state() > 0 {
-                            video.set_current_time(0.0);
-                        }
-                        playing.set(false);
-                        if state.get().eq_ignore_ascii_case("speaking") {
-                            if let Some(notice) = notice {
-                                notice.set(
-                                    "AYRA motion clip could not play; using audio-reactive fallback."
-                                        .to_owned(),
-                                );
-                            }
-                        }
-                    }
-                });
-            }
-            Err(_) => {
-                motion_playing_state.set(false);
-                if let Some(notice) = motion_notice {
-                    notice.set(
-                        "AYRA motion clip could not play; using audio-reactive fallback.".to_owned(),
-                    );
-                }
-            }
-        }
-    });
-
     view! {
         <figure
             class="ayra-avatar-stage"
             data-state=move || state.get().to_ascii_lowercase()
             data-mouth-pulse=move || if mouth_pulse.get() { "true" } else { "false" }
-            data-motion-playing=move || if motion_playing.get() { "true" } else { "false" }
         >
             <div class="ayra-avatar-scene">
                 <video
@@ -524,19 +446,6 @@ fn AyraAvatarVideo(
                     data-static-avatar="true"
                     aria-label="AYRA avatar portrait"
                 ></video>
-                <Show when=move || motion_enabled fallback=|| ()>
-                    <video
-                        class="ayra-avatar-motion-video"
-                        node_ref=motion_video
-                        src="/ayra-demo.mp4"
-                        poster="/ayra-portrait.jpg?v=71c8cef3"
-                        muted=true
-                        loop=true
-                        playsinline=true
-                        preload="none"
-                        aria-label="AYRA speaking animation"
-                    ></video>
-                </Show>
                 <div class="ayra-avatar-face-overlay" aria-hidden="true">
                     <span class="ayra-avatar-eye-lid left"></span>
                     <span class="ayra-avatar-eye-lid right"></span>
@@ -544,14 +453,6 @@ fn AyraAvatarVideo(
                 </div>
             </div>
         </figure>
-    }
-}
-
-fn pause_avatar_motion_video(video: &HtmlVideoElement, notice: Option<RwSignal<String>>) {
-    if video.pause().is_err() {
-        if let Some(notice) = notice {
-            notice.set("AYRA motion clip could not be paused.".to_owned());
-        }
     }
 }
 
@@ -1398,6 +1299,13 @@ mod tests {
         assert_eq!(local_tts_language("Hello, take a short break.", "hi"), "hi");
         assert_eq!(local_tts_language("Hello, take a short break.", "en"), "en");
     }
+
+    #[test]
+    fn development_audio_mouth_closes_on_silence_and_responds_to_voice() {
+        assert_eq!(audio_mouth_open(0.0, true), 0.0);
+        assert!(audio_mouth_open(0.04, true) > audio_mouth_open(0.02, true));
+        assert!((audio_mouth_open(0.0, false) - 0.04).abs() < f64::EPSILON);
+    }
 }
 fn system_timestamp() -> String { js_sys::Date::new_0().to_locale_time_string("en-US").as_string().unwrap_or_else(|| "now".to_owned()) }
 fn format_bytes(size: i64) -> String { if size < 1024 { format!("{size} B") } else if size < 1_048_576 { format!("{:.1} KiB", size as f64 / 1024.0) } else if size < 1_073_741_824 { format!("{:.1} MiB", size as f64 / 1_048_576.0) } else { format!("{:.1} GiB", size as f64 / 1_073_741_824.0) } }
@@ -1586,14 +1494,19 @@ async fn speak_kokoro_reply(
     }
 
     state.set(speaking_state.to_owned());
-    let stage = web_sys::window()
-        .and_then(|window| window.document())
+    let document = web_sys::window().and_then(|window| window.document());
+    let development_avatar = document
+        .as_ref()
+        .and_then(|document| document.query_selector(".development-workspace").ok().flatten())
+        .is_some();
+    let stage = document
         .and_then(|document| document.query_selector(".ayra-avatar-stage").ok().flatten())
         .and_then(|element| element.dyn_into::<HtmlElement>().ok());
     if let Some(stage) = &stage {
         let _ = stage.set_attribute("data-audio-reactive", "true");
     }
     let mut samples = [0_u8; 256];
+    let mut smoothed_mouth_open = 0.0;
     while !audio.ended() {
         if audio.paused() {
             if let Some(stage) = &stage {
@@ -1614,9 +1527,23 @@ async fn speak_kokoro_reply(
         }).sum::<f64>() / samples.len() as f64).sqrt();
         if let Some(stage) = &stage {
             let style = stage.style();
-            let mouth_open = ((rms - 0.012) * 5.5).clamp(0.04, 0.92);
-            let head_y = -(rms * 4.0).clamp(0.0, 1.8);
-            let head_tilt = (rms * 1.2).clamp(0.0, 0.22);
+            let target_mouth_open = audio_mouth_open(rms, development_avatar);
+            let mouth_open = if development_avatar {
+                smoothed_mouth_open = smoothed_mouth_open * 0.55 + target_mouth_open * 0.45;
+                smoothed_mouth_open
+            } else {
+                target_mouth_open
+            };
+            let head_y = if development_avatar {
+                -(rms * 12.0).clamp(0.0, 1.4)
+            } else {
+                -(rms * 4.0).clamp(0.0, 1.8)
+            };
+            let head_tilt = if development_avatar {
+                (audio.current_time() * 2.2).sin() * mouth_open * 0.6
+            } else {
+                (rms * 1.2).clamp(0.0, 0.22)
+            };
             let _ = style.set_property("--ayra-mouth-open", &format!("{mouth_open:.3}"));
             let _ = style.set_property("--ayra-head-y", &format!("{head_y:.2}px"));
             let _ = style.set_property("--ayra-head-tilt", &format!("{head_tilt:.3}deg"));
@@ -1634,6 +1561,14 @@ async fn speak_kokoro_reply(
     let _ = web_sys::Url::revoke_object_url(&audio_url);
     state.set(idle_state.to_owned());
     Ok(())
+}
+
+fn audio_mouth_open(rms: f64, development_avatar: bool) -> f64 {
+    if development_avatar {
+        ((rms - 0.006) * 8.5).clamp(0.0, 0.92)
+    } else {
+        ((rms - 0.012) * 5.5).clamp(0.04, 0.92)
+    }
 }
 
 fn speak_with_kokoro(
@@ -1845,7 +1780,7 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
             <button type="button" class="mobile-ayra-toggle" aria-label="Open AYRA panel" on:click=move |_| { if let Some(w)=web_sys::window(){ if let Some(d)=w.document(){ if let Some(p)=d.query_selector(".shared-ayra-panel,.ayra-panel").ok().flatten(){ let _=p.class_list().toggle("ayra-open"); } } } }>"AYRA"</button>
             <aside class="ayra-panel" aria-label="AYRA panel" on:keydown=move|ev|{if ev.key()=="Escape"{active_tool.set(String::new());}}><Show when=move||!active_tool.get().is_empty() fallback=||()><div class="drawer-scrim" role="presentation" on:click=move |_|active_tool.set(String::new())></div></Show>
                 <section class="ayra-panel-top">
-                    <AyraAvatarVideo class="ayra-development-video" state=ayra_state mouth_pulse motion_enabled=true notice/>
+                    <AyraAvatarVideo class="ayra-development-video" state=ayra_state mouth_pulse/>
                     <span class="ayra-avatar-nameplate" aria-label="AYRA">"AYRA"</span>
                 </section>
                 <section class="ayra-action-row" aria-label="AYRA quick actions">
