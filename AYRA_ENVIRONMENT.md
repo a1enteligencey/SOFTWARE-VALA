@@ -10,6 +10,7 @@ Last live verification: 2026-12-16.
 - VPS hostname: `srv2278156`; public IPv4: `191.215.52.99`.
 - The Hostinger panel is signed in in the shared VS Code browser. The Web console launcher is visible; the launcher did not open a terminal during this verification.
 - The agent workspace itself is on this live VPS. `ayraai-backend` is active and `/api/health` returned healthy during the current verification.
+- The Rust task runner is deployed with Ollama-only execution. Its systemd drop-in `/etc/systemd/system/ayraai-backend.service.d/phase24-timeout.conf` sets `TimeoutStopSec=150s` so an active task can finish within the worker's 120-second request timeout.
 
 ## GitHub
 
