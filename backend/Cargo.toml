@@ -27,7 +27,7 @@ base64 = "0.23.1"
 chacha20poly1305 = "0.10"
 rand = "0.8"
 bytes = "1.12.2"
-trad = "0.1.0"
+ct2rs = { version = "=0.9.22", default-features = false, features = ["sentencepiece", "dnnl"] }
 transcribe-rs = { version = "0.3.12", features = ["whisper-cpp"] }
 hound = "3.5.1"
 any-tts = { version = "0.2.0", default-features = false, features = ["kokoro", "download"] }

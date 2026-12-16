@@ -195,13 +195,14 @@ async fn voice_status(
         "tts": tts,
         "backend_stt": stt,
         "backend_tts": tts,
-        "translate": "offline_trad",
+        "translate": crate::ayra::translation_engine_status(),
+        "translate_license": crate::ayra::TRANSLATION_LICENSE_NOTE,
         "llm_runtime": llm,
         "voice_listen": "browser_web_speech",
         "voice_speak": "browser_speech_synthesis",
         "fallback_stt": "browser_web_speech",
         "fallback_tts": "browser_speech_synthesis",
-        "note": "Offline trad is active; local Whisper tiny STT and Kokoro-82M TTS are real CPU engines"
+        "note": "Local Marian OPUS-MT INT16 translation (Apache-2.0); local Whisper tiny STT and Kokoro-82M TTS are real CPU engines"
     })))
 }
 
@@ -248,4 +249,22 @@ mod tests {
         let response=app.clone().oneshot(request(Method::GET,"/api/development/keys",Some(&other),false,Body::empty())).await.unwrap();assert_eq!(response.status(),StatusCode::OK);let keys:Vec<AyraKeyEntry>=serde_json::from_slice(&to_bytes(response.into_body(),1_048_576).await.unwrap()).unwrap();assert!(keys.is_empty());
         let response=app.clone().oneshot(request(Method::POST,"/api/development/keys",Some(&owner),false,Body::from(r#"{"label":"X","key_type":"other","password":"x"}"#))).await.unwrap();assert_eq!(response.status(),StatusCode::FORBIDDEN);
     }
+
+    #[tokio::test]
+    async fn voice_status_reports_translation_license_and_preserves_voice_engines() {
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(&root).await;
+        let owner = seed_owner(&state, "owner@example.test").await;
+        let response = app::router(state).oneshot(request(Method::GET, "/api/development/voice/status", Some(&owner), false, Body::empty())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let status: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+        assert_eq!(status["translate"].as_str(), Some(crate::ayra::translation_engine_status()));
+        assert_eq!(status["translate_license"].as_str(), Some(crate::ayra::TRANSLATION_LICENSE_NOTE));
+        assert_eq!(status["stt"], status["backend_stt"]);
+        assert_eq!(status["tts"], status["backend_tts"]);
+        assert_eq!(status["fallback_stt"], "browser_web_speech");
+        assert_eq!(status["fallback_tts"], "browser_speech_synthesis");
+        assert!(!status.to_string().contains("NLLB"));
+    }
+
 }
