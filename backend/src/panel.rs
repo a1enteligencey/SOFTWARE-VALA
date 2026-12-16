@@ -175,20 +175,7 @@ async fn voice_status(
     let stt = if stt_ready { "local_transcribe-rs_whisper-tiny" } else { "unavailable (model engine not installed)" };
     let tts = if tts_ready { "local_any-tts_kokoro-82m" } else { "unavailable (model engine not installed)" };
 
-    let url = std::env::var("AYRA_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
-    let model = std::env::var("AYRA_OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:14b-instruct-q4_K_M".to_owned());
-    let mut llm = "unavailable (Ollama not reachable)".to_owned();
-    if let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build() {
-        if let Ok(response) = client.get(format!("{}/api/tags", url.trim_end_matches('/'))).send().await {
-            if response.status().is_success() {
-                if let Ok(value) = response.json::<serde_json::Value>().await {
-                    if value.get("models").and_then(|v| v.as_array()).map(|v| !v.is_empty()).unwrap_or(false) {
-                        llm = format!("connected (Ollama): {model}");
-                    }
-                }
-            }
-        }
-    }
+    let llm = crate::ayra::llm_runtime_status().await;
 
     Ok(Json(serde_json::json!({
         "stt": stt,
@@ -206,6 +193,40 @@ async fn voice_status(
     })))
 }
 
+fn kaggle_status_payload(env_username: bool, env_key: bool, vault_entry: bool) -> serde_json::Value {
+    let (status, credential_source) = if env_username && env_key && vault_entry {
+        ("credentials configured; connectivity not checked", "environment_and_encrypted_key_vault")
+    } else if env_username && env_key {
+        ("credentials configured; connectivity not checked", "environment")
+    } else if vault_entry {
+        ("credentials stored; connectivity not checked", "encrypted_key_vault")
+    } else {
+        ("not configured", "none")
+    };
+    serde_json::json!({
+        "integration": "kaggle",
+        "status": status,
+        "credential_source": credential_source,
+        "connectivity": "not_checked",
+        "read_only": true,
+        "credentials_returned": false,
+        "note": "This endpoint only reports configuration and never transmits or returns credential values."
+    })
+}
+
+async fn kaggle_status(
+    State(state): State<AppState>, headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    let actor = auth::require_admin(&state, &headers).await?;
+    let env_username = std::env::var("KAGGLE_USERNAME").ok().is_some_and(|value| !value.trim().is_empty());
+    let env_key = std::env::var("KAGGLE_KEY").ok().is_some_and(|value| !value.trim().is_empty());
+    let vault_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ayra_keys WHERE owner_email=? AND lower(label) LIKE '%kaggle%'",
+    ).bind(&actor.email).fetch_one(&state.db).await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Kaggle configuration status unavailable"))?;
+    Ok(Json(kaggle_status_payload(env_username, env_key, vault_count > 0)))
+}
+
 async fn voice_unsupported()->(StatusCode,Json<ApiError>) {(StatusCode::NOT_IMPLEMENTED,Json(ApiError{error:"Local STT/TTS model not installed".to_owned()}))}
 
 pub fn router(state:AppState)->Router{
@@ -216,8 +237,10 @@ pub fn router(state:AppState)->Router{
  .route("/api/development/memory",get(list_memory).post(create_memory))
  .route("/api/development/memory/{id}",delete(delete_memory))
  .route("/api/development/projects/{project_id}/tasks/batch",post(batch_tasks))
+ .route("/api/development/integrations/kaggle/status",get(kaggle_status))
  .route("/api/development/voice/status",get(voice_status))
  .route("/api/development/voice/stt",post(voice_stt)).route("/api/development/voice/tts",post(voice_tts)).with_state(state)
+
 }
 #[cfg(test)]
 mod tests {
@@ -225,7 +248,6 @@ mod tests {
     use crate::{app, db, state::AppState};
     use axum::body::{to_bytes, Body};
     use axum::http::{Method, Request};
-    use http_body_util::BodyExt;
     use std::{collections::HashMap, sync::Arc};
     use tempfile::TempDir;
     use tokio::sync::Mutex;
@@ -265,6 +287,16 @@ mod tests {
         assert_eq!(status["fallback_stt"], "browser_web_speech");
         assert_eq!(status["fallback_tts"], "browser_speech_synthesis");
         assert!(!status.to_string().contains("NLLB"));
+    }
+
+    #[test]
+    fn kaggle_status_is_honest_without_credentials() {
+        let status = kaggle_status_payload(false, false, false);
+        assert_eq!(status["status"], "not configured");
+        assert_eq!(status["credential_source"], "none");
+        assert_eq!(status["connectivity"], "not_checked");
+        assert_eq!(status["read_only"], true);
+        assert_eq!(status["credentials_returned"], false);
     }
 
 }
