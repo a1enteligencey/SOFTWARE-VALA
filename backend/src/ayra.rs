@@ -208,7 +208,7 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result
             }
         }
     }
-    Ok(Json(AyraStatusResponse { llm_runtime, translation_engine, voice_frontend:"browser_web_speech".to_owned(), agent_runtime:"not connected".to_owned(), note }))
+    Ok(Json(AyraStatusResponse { llm_runtime, translation_engine, voice_frontend:"browser_web_speech".to_owned(), voice_listen:"browser_web_speech".to_owned(), voice_speak:"browser_speech_synthesis".to_owned(), agent_runtime:"not connected".to_owned(), note }))
 }
 
 pub fn router(state: AppState) -> Router {

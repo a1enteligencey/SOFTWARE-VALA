@@ -62,6 +62,7 @@ struct TaskRecord {
     description: Option<String>,
     status: String,
     note: Option<String>,
+    scheduled_for: Option<String>,
     created_by: String,
     created_at: String,
     updated_at: String,
@@ -353,16 +354,16 @@ async fn create_task(
         .bind(&id).bind(&project_id).bind(title).bind(description.as_deref()).bind(&actor.email).bind(&timestamp).bind(&timestamp).execute(&state.db).await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     audit(&state, "task.queued", &actor.email, Some(&format!("project={project_id} task={id} title={title}"))).await;
-    Ok((StatusCode::CREATED, Json(DevelopmentTaskEntry { id, project_id, title:title.to_owned(), description, status:"queued".to_owned(), note:Some("agent runtime not connected (Ollama unavailable)".to_owned()), created_at:timestamp.clone(), updated_at:timestamp })))
+    Ok((StatusCode::CREATED, Json(DevelopmentTaskEntry { id, project_id, title:title.to_owned(), description, status:"queued".to_owned(), note:Some("agent runtime not connected (Ollama unavailable)".to_owned()), scheduled_for:None, created_at:timestamp.clone(), updated_at:timestamp })))
 }
 
 async fn list_tasks(
     State(state): State<AppState>, headers: HeaderMap, Path(project_id): Path<String>,
 ) -> Result<Json<Vec<DevelopmentTaskEntry>>, (StatusCode, Json<ApiError>)> {
     let (_, _) = require_project(&state, &headers, &project_id).await?;
-    let rows = sqlx::query_as::<_, TaskRecord>("SELECT id,project_id,title,description,status,note,created_by,created_at,updated_at FROM tasks WHERE project_id=? ORDER BY created_at DESC")
+    let rows = sqlx::query_as::<_, TaskRecord>("SELECT id,project_id,title,description,status,note,scheduled_for,created_by,created_at,updated_at FROM tasks WHERE project_id=? ORDER BY created_at DESC")
         .bind(project_id).fetch_all(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    Ok(Json(rows.into_iter().map(|r| DevelopmentTaskEntry { id:r.id, project_id:r.project_id, title:r.title, description:r.description, status:r.status, note:r.note, created_at:r.created_at, updated_at:r.updated_at }).collect()))
+    Ok(Json(rows.into_iter().map(|r| DevelopmentTaskEntry { id:r.id, project_id:r.project_id, title:r.title, description:r.description, status:r.status, note:r.note, scheduled_for:r.scheduled_for, created_at:r.created_at, updated_at:r.updated_at }).collect()))
 }
 
 pub fn router(state: AppState) -> Router {

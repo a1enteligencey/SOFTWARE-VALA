@@ -363,3 +363,13 @@ th { color:var(--muted); font-size:10px; letter-spacing:.08em; text-transform:up
 .ayra-panel-top::after { content:''; position:absolute; z-index:2; inset:0; pointer-events:none; background:linear-gradient(120deg,rgba(255,225,198,.035),transparent 38%,rgba(99,102,241,.025)); }
 .ayra-panel-top .ayra-avatar-video { filter:saturate(.82) contrast(.96) brightness(.92); transform:rotate(-0.35deg) scale(1.012); transform-origin:center center; }
 @media (max-width:899px) { .ayra-action-row button { min-height:44px; } .ayra-inline-tool { bottom:178px; max-height:220px; } }
+
+
+.ayra-vault-form { display:grid; grid-template-columns:1fr 1fr; gap:6px; padding:8px 0; }
+.ayra-vault-form input,.ayra-vault-form select { min-height:44px; border:1px solid var(--border); border-radius:9px; background:var(--card); color:var(--text); padding:0 8px; font-size:11px; }
+.ayra-vault-form button,.ayra-inline-action { min-height:44px; border:1px solid rgba(34,211,238,.28); border-radius:9px; background:rgba(34,211,238,.08); color:var(--cyan); font-size:11px; }
+.ayra-vault-row,.ayra-memory-row { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:6px; align-items:center; padding:8px 0; border-top:1px solid rgba(255,255,255,.06); }
+.ayra-vault-row strong { font-size:11px; }
+.ayra-vault-row small,.ayra-vault-row span,.ayra-vault-row code { color:var(--subtext); font-size:9px; }
+.ayra-vault-row button,.ayra-memory-row button { min-height:44px; border:1px solid var(--border); border-radius:8px; background:var(--card); color:var(--text); }
+.ayra-inline-tool textarea { width:100%; min-height:66px; resize:vertical; border:1px solid var(--border); border-radius:9px; background:var(--card); color:var(--text); padding:8px; font-size:11px; }

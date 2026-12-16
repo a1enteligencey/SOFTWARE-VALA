@@ -83,13 +83,25 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_ayra_messages_project ON ayra_messages(project_id);
-    CREATE INDEX IF NOT EXISTS idx_ayra_messages_created ON ayra_messages(created_at DESC);"#).execute(db).await?;
+    CREATE INDEX IF NOT EXISTS idx_ayra_messages_created ON ayra_messages(created_at DESC);
+    CREATE TABLE IF NOT EXISTS ayra_keys (
+        id TEXT PRIMARY KEY, owner_email TEXT NOT NULL, project_id TEXT,
+        label TEXT NOT NULL, key_type TEXT NOT NULL, url TEXT, username TEXT,
+        password_enc TEXT NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ayra_keys_owner ON ayra_keys(owner_email, created_at DESC);
+    CREATE TABLE IF NOT EXISTS ayra_memories (
+        id TEXT PRIMARY KEY, owner_email TEXT NOT NULL, project_id TEXT,
+        content TEXT NOT NULL, category TEXT, created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ayra_memories_owner ON ayra_memories(owner_email, created_at DESC);"#).execute(db).await?;
 
     add_column_if_missing(db, "boss_approvals", "description", "TEXT NOT NULL DEFAULT ''").await?;
     add_column_if_missing(db, "boss_approvals", "requested_by", "TEXT NOT NULL DEFAULT 'unknown'").await?;
     add_column_if_missing(db, "boss_approvals", "payload_json", "TEXT NOT NULL DEFAULT '{}'").await?;
     add_column_if_missing(db, "boss_approvals", "decision_reason", "TEXT").await?;
     add_column_if_missing(db, "sessions", "actor_kind", "TEXT NOT NULL DEFAULT 'super_admin'").await?;
+    add_column_if_missing(db, "tasks", "scheduled_for", "TEXT").await?;
     let session_foreign_keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_list('sessions')")
         .fetch_one(db).await?;
     if session_foreign_keys > 0 {

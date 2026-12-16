@@ -3,6 +3,7 @@ mod auth;
 mod db;
 mod development;
 mod ayra;
+mod panel;
 mod state;
 
 #[tokio::main]

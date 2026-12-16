@@ -51,7 +51,23 @@ pub struct DevelopmentFileContentResponse { pub id: String, pub filename: String
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateDevelopmentTaskRequest { pub title: String, pub description: Option<String> }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DevelopmentTaskEntry { pub id: String, pub project_id: String, pub title: String, pub description: Option<String>, pub status: String, pub note: Option<String>, pub created_at: String, pub updated_at: String }
+pub struct DevelopmentTaskEntry { pub id: String, pub project_id: String, pub title: String, pub description: Option<String>, pub status: String, pub note: Option<String>, pub scheduled_for: Option<String>, pub created_at: String, pub updated_at: String }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AyraKeyEntry { pub id: String, pub label: String, pub key_type: String, pub url: Option<String>, pub username: Option<String>, pub has_password: bool, pub password_masked: String, pub created_at: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateAyraKeyRequest { pub label: String, pub key_type: String, pub url: Option<String>, pub username: Option<String>, pub password: String, pub project_id: Option<String> }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AyraKeyReveal { pub id: String, pub password: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AyraMemoryEntry { pub id: String, pub content: String, pub category: Option<String>, pub project_id: Option<String>, pub created_at: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateAyraMemoryRequest { pub content: String, pub category: Option<String>, pub project_id: Option<String> }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchDevelopmentTaskItem { pub title: String, pub description: Option<String>, pub scheduled_for: Option<String> }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchDevelopmentTaskRequest { pub tasks: Vec<BatchDevelopmentTaskItem> }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CsrfResponse { pub csrf_token: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,4 +85,4 @@ pub struct AyraMessageResponse { pub message_id: String, pub detected_lang: Stri
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AyraMessageEntry { pub id: String, pub project_id: String, pub input_mode: String, pub user_text: String, pub detected_lang: String, pub translated_text: String, pub reply_text: String, pub reply_lang: String, pub state: String, pub task_id: Option<String>, pub note: Option<String>, pub created_at: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AyraStatusResponse { pub llm_runtime: String, pub translation_engine: String, pub voice_frontend: String, pub agent_runtime: String, pub note: String }
+pub struct AyraStatusResponse { pub llm_runtime: String, pub translation_engine: String, pub voice_frontend: String, pub voice_listen: String, pub voice_speak: String, pub agent_runtime: String, pub note: String }
