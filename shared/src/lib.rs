@@ -51,7 +51,20 @@ pub struct DevelopmentFileContentResponse { pub id: String, pub filename: String
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateDevelopmentTaskRequest { pub title: String, pub description: Option<String> }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DevelopmentTaskEntry { pub id: String, pub project_id: String, pub title: String, pub description: Option<String>, pub status: String, pub note: Option<String>, pub scheduled_for: Option<String>, pub created_at: String, pub updated_at: String }
+pub struct DevelopmentTaskEntry {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub status: String,
+    pub note: Option<String>,
+    pub scheduled_for: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub retries: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AyraKeyEntry { pub id: String, pub label: String, pub key_type: String, pub url: Option<String>, pub username: Option<String>, pub has_password: bool, pub password_masked: String, pub created_at: String }

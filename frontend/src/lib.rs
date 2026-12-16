@@ -4,7 +4,7 @@ use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::de::DeserializeOwned;
-use std::{cell::{Cell, RefCell}, rc::Rc};
+use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 use wasm_bindgen::{closure::Closure, JsCast};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{AnalyserNode, AudioContext, Headers, HtmlAudioElement, HtmlElement, HtmlMediaElement, HtmlVideoElement, MediaStream, Request, RequestCredentials, RequestInit, RequestMode, Response, RtcConfiguration, RtcPeerConnection, RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent};
@@ -16,6 +16,7 @@ thread_local! {
     static LIVE_TRACK_HANDLER: RefCell<Option<Closure<dyn FnMut(RtcTrackEvent)>>> = const { RefCell::new(None) };
     static LIVE_ICE_HANDLER: RefCell<Option<Closure<dyn FnMut(RtcPeerConnectionIceEvent)>>> = const { RefCell::new(None) };
     static UNLOCKED_AUDIO_CONTEXT: RefCell<Option<AudioContext>> = const { RefCell::new(None) };
+    static TASK_POLL_HANDLERS: RefCell<HashMap<i32, Closure<dyn FnMut()>>> = RefCell::new(HashMap::new());
 }
 
 fn prime_audio_context(notice: RwSignal<String>) {
@@ -268,7 +269,75 @@ fn Topbar(role: String, active_tool: RwSignal<String>, language: RwSignal<String
 
 #[component] fn EmptyState(title:&'static str)->impl IntoView{view!{<div class="empty-state"><strong>{title}</strong><p>"No records yet. This state is real and not sample data."</p></div>}}
 
-#[component] fn Overview()->impl IntoView{let data=RwSignal::new(None::<OverviewResponse>);let audits=RwSignal::new(Vec::<AuditLogEntry>::new());let load=move||{spawn_local(async move{if let Ok((_,v))=api::<OverviewResponse>("GET","/api/super-admin/overview",None,None).await{data.set(Some(v));}if let Ok((_,v))=api::<Vec<AuditLogEntry>>("GET","/api/super-admin/audit-logs",None,None).await{audits.set(v);}})};load();view!{<div class="page"><div class="welcome-row"><div><h2>"System overview"</h2><p>"Live status from the AYRA AI control plane."</p></div><button class="secondary-button" on:click=move|_|load()>"Refresh"</button></div><div class="metric-grid"><Metric label="SYSTEM HEALTH" value=move||data.get().map(|v|v.system_health).unwrap_or_else(||"Loading".to_owned()) note="Backend process"/><Metric label="DATABASE" value=move||data.get().map(|v|v.database_health).unwrap_or_else(||"Loading".to_owned()) note="SQLite storage"/><Metric label="SUPER ADMINS" value=move||data.get().map(|v|v.super_admin_count.to_string()).unwrap_or_else(||"—".to_owned()) note="Authenticated administrators"/><Metric label="PENDING APPROVALS" value=move||data.get().map(|v|v.pending_approvals.to_string()).unwrap_or_else(||"—".to_owned()) note="Honest queue count"/></div><div class="content-grid"><article class="panel-card"><div class="card-heading"><div><span class="eyebrow">"LIVE"</span><h3>"Domain & HTTPS"</h3></div><span class="status-pill success">"CONNECTED"</span></div><dl><div><dt>"Domain"</dt><dd>"ayraai.tech"</dd></div><div><dt>"HTTPS"</dt><dd>"Valid certificate"</dd></div><div><dt>"Backend"</dt><dd>"Local reverse proxy"</dd></div></dl></article><article class="panel-card"><div class="card-heading"><div><span class="eyebrow">"AUDIT"</span><h3>"Recent security activity"</h3></div><span class="count-badge">{move||audits.get().len().to_string()}</span></div><div class="audit-list">{move||if audits.get().is_empty(){view!{<EmptyState title="No audit activity"/>}.into_any()}else{audits.get().into_iter().take(8).map(|e|view!{<div class="audit-row"><span class="status-dot success"></span><div><strong>{e.action}</strong><small>{e.actor_email.unwrap_or_else(||"system".to_owned())}</small></div><time>{e.created_at}</time></div>}).collect_view().into_any()}}</div></article></div></div>}}
+#[component]
+fn Overview() -> impl IntoView {
+    let data = RwSignal::new(None::<OverviewResponse>);
+    let audits = RwSignal::new(Vec::<AuditLogEntry>::new());
+    let load = move || {
+        spawn_local(async move {
+            if let Ok((_, value)) =
+                api::<OverviewResponse>("GET", "/api/super-admin/overview", None, None).await
+            {
+                data.set(Some(value));
+            }
+            if let Ok((_, value)) =
+                api::<Vec<AuditLogEntry>>("GET", "/api/super-admin/audit-logs", None, None).await
+            {
+                audits.set(value);
+            }
+        });
+    };
+    load();
+    view! {
+        <div class="page">
+            <div class="welcome-row">
+                <div>
+                    <h2>"System overview"</h2>
+                    <p>"Live status from the AYRA AI control plane."</p>
+                </div>
+                <button class="secondary-button" on:click=move |_| load()>"Refresh"</button>
+            </div>
+            <div class="metric-grid">
+                <Metric label="SYSTEM HEALTH" value=move || data.get().map(|v| v.system_health).unwrap_or_else(|| "unknown".to_owned()) note="Backend process"/>
+                <Metric label="DATABASE" value=move || data.get().map(|v| v.database_health).unwrap_or_else(|| "unknown".to_owned()) note="SQLite storage"/>
+                <Metric label="SUPER ADMINS" value=move || data.get().map(|v| v.super_admin_count.to_string()).unwrap_or_else(|| "—".to_owned()) note="Authenticated administrators"/>
+                <Metric label="PENDING APPROVALS" value=move || data.get().map(|v| v.pending_approvals.to_string()).unwrap_or_else(|| "—".to_owned()) note="Honest queue count"/>
+            </div>
+            <div class="content-grid">
+                <article class="panel-card">
+                    <div class="card-heading">
+                        <div><span class="eyebrow">"LIVE"</span><h3>"Domain & HTTPS"</h3></div>
+                        <span class="status-pill">{move || data.get().as_ref().map(|v| v.system_health.clone()).unwrap_or_else(|| "unknown".to_owned())}</span>
+                    </div>
+                    <dl>
+                        <div><dt>"Domain"</dt><dd>{move || data.get().map(|v| if v.domain.trim().is_empty() { "unknown".to_owned() } else { v.domain }).unwrap_or_else(|| "unknown".to_owned())}</dd></div>
+                        <div><dt>"HTTPS"</dt><dd>{move || data.get().map(|v| if v.https { "enabled".to_owned() } else { "not detected".to_owned() }).unwrap_or_else(|| "unknown".to_owned())}</dd></div>
+                        <div><dt>"Database health"</dt><dd>{move || data.get().map(|v| v.database_health).unwrap_or_else(|| "unknown".to_owned())}</dd></div>
+                    </dl>
+                </article>
+                <article class="panel-card">
+                    <div class="card-heading">
+                        <div><span class="eyebrow">"AUDIT"</span><h3>"Recent security activity"</h3></div>
+                        <span class="count-badge">{move || audits.get().len().to_string()}</span>
+                    </div>
+                    <div class="audit-list">
+                        {move || if audits.get().is_empty() {
+                            view! { <EmptyState title="No audit activity"/> }.into_any()
+                        } else {
+                            audits.get().into_iter().take(8).map(|entry| view! {
+                                <div class="audit-row">
+                                    <span class="status-dot success"></span>
+                                    <div><strong>{entry.action}</strong><small>{entry.actor_email.unwrap_or_else(|| "system".to_owned())}</small></div>
+                                    <time>{entry.created_at}</time>
+                                </div>
+                            }).collect_view().into_any()
+                        }}
+                    </div>
+                </article>
+            </div>
+        </div>
+    }
+}
 
 #[component] fn Metric(label:&'static str,value:impl Fn()->String+Send+'static,note:&'static str)->impl IntoView{view!{<article class="metric-card"><span>{label}</span><strong>{value()}</strong><small>{note}</small></article>}}
 
@@ -526,6 +595,20 @@ fn SharedAyraPanel(csrf: RwSignal<String>, active_tool: RwSignal<String>, langua
 
     let load_memories=move||{spawn_local(async move{match api::<Vec<AyraMemoryEntry>>("GET","/api/development/memory?limit=100&offset=0",None,None).await{Ok((_,value))=>{memory_offset.set(value.len() as i64);memories.set(value);},Err(error)=>notice.set(error)}});};
     let load_tasks=move||{let project=selected_project.get();if project.is_empty(){tasks.set(Vec::new());return;}spawn_local(async move{match api::<Vec<DevelopmentTaskEntry>>("GET",&format!("/api/development/projects/{project}/tasks"),None,None).await{Ok((_,value))=>tasks.set(value),Err(error)=>notice.set(error)}});};
+    let load_tasks_for_poll=load_tasks.clone();
+    let active_for_task_poll=active;
+    if let Some(window)=web_sys::window(){
+        let poll=Closure::wrap(Box::new(move||{
+            if active_for_task_poll.get()=="task"{load_tasks_for_poll();}
+        }) as Box<dyn FnMut()>);
+        if let Ok(interval)=window.set_interval_with_callback_and_timeout_and_arguments_0(poll.as_ref().unchecked_ref(),5000){
+            TASK_POLL_HANDLERS.with(|handlers|{handlers.borrow_mut().insert(interval,poll);});
+            on_cleanup(move||{
+                if let Some(window)=web_sys::window(){window.clear_interval_with_handle(interval);}
+                TASK_POLL_HANDLERS.with(|handlers|{handlers.borrow_mut().remove(&interval);});
+            });
+        }
+    }
     let load_tasks_for_projects=load_tasks.clone();
     let load_projects=move||{let load_tasks=load_tasks_for_projects.clone();spawn_local(async move{match api::<Vec<DevelopmentProjectEntry>>("GET","/api/development/projects",None,None).await{Ok((_,value))=>{let storage=web_sys::window().and_then(|w|w.local_storage().ok().flatten());let stored=storage.as_ref().and_then(|s|s.get_item("ayra_selected_project").ok().flatten());let current=selected_project.get();let selected=if value.iter().any(|project|project.id==current){current}else if stored.as_ref().is_some_and(|id|value.iter().any(|project|project.id==*id)){stored.unwrap()}else{value.first().map(|project|project.id.clone()).unwrap_or_default()};selected_project.set(selected.clone());if let Some(storage)=storage{if selected.is_empty(){let _=storage.remove_item("ayra_selected_project");}else{let _=storage.set_item("ayra_selected_project",&selected);}}projects.set(value);load_tasks();},Err(error)=>notice.set(error)}});};
     load_projects();
@@ -641,7 +724,7 @@ fn SharedAyraPanel(csrf: RwSignal<String>, active_tool: RwSignal<String>, langua
                     <label for="shared-task-project">"Active project"</label><select id="shared-task-project" aria-label="Active project" prop:value=move||selected_project.get() on:change=move|event|{let value=event_target_value(&event);selected_project.set(value.clone());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_selected_project",&value);}load_tasks_for_drawer();}><option value="">"Select project"</option>{move||projects.get().into_iter().map(|project|view!{<option value={project.id.clone()}>{project.name}</option>}).collect_view()}</select>
                     <label for="shared-task-time">"Schedule (optional)"</label><input id="shared-task-time" type="time" aria-label="Scheduled time" prop:value=move||task_time.get() on:input=move|event|task_time.set(event_target_value(&event))/><textarea aria-label="Tasks (one per line)" placeholder="One task per line..." prop:value=move||task_text.get() on:input=move|event|task_text.set(event_target_value(&event))></textarea>
                     <button type="button" class="ayra-inline-action" on:click=move |_|{let project=selected_project.get();if project.is_empty(){notice.set("Select a project before adding tasks.".to_owned());return;}let items=task_text.get().lines().map(str::trim).filter(|line|!line.is_empty()).map(|title|BatchDevelopmentTaskItem{title:title.to_owned(),description:None,scheduled_for:if task_time.get().is_empty(){None}else{Some(task_time.get())}}).collect::<Vec<_>>();if items.is_empty(){notice.set("Enter at least one task.".to_owned());return;}let body=serde_json::to_string(&BatchDevelopmentTaskRequest{tasks:items}).unwrap();let token=csrf.get();let refresh=load_tasks_for_submit.clone();spawn_local(async move{match api::<Vec<DevelopmentTaskEntry>>("POST",&format!("/api/development/projects/{project}/tasks/batch"),Some(&body),Some(&token)).await{Ok((_,value))=>{task_text.set(String::new());notice.set(format!("{} tasks added to the selected project.",value.len()));refresh();},Err(error)=>notice.set(error)}});}>"Add tasks to AYRA"</button>
-                    {move||if tasks.get().is_empty(){view!{<p>"No queued tasks for this project."</p>}.into_any()}else{tasks.get().into_iter().take(20).map(|task|view!{<div class="ayra-mini-task"><strong>{task.title}</strong><small>{task.status}</small></div>}).collect_view().into_any()}}
+                    {move||if tasks.get().is_empty(){view!{<p>"No tasks for this project."</p>}.into_any()}else{tasks.get().into_iter().take(20).map(|task|{let status_class=format!("task-status-badge {}",task_status_class(&task.status));view!{<div class="ayra-mini-task"><div class="ayra-mini-task-heading"><strong>{task.title}</strong><span class={status_class}>{task.status}</span></div>{task.note.map(|note|view!{<small class="ayra-mini-task-note">{note}</small>})}{task.completed_at.map(|completed_at|view!{<small class="ayra-mini-task-meta">{"Completed "}{completed_at}</small>})}{(task.retries>0).then(||view!{<small class="ayra-mini-task-meta">{format!("Retries: {}",task.retries)}</small>})}</div>}}).collect_view().into_any()}}
                 </div>
             </Show>
             <Show when=move||active.get()=="mic" fallback=||()><div class="ayra-inline-tool" role="dialog" aria-modal="true" aria-label="Voice controls"><div class="ayra-inline-tool-head"><strong>"MIC / SPEAKER"</strong><button type="button" aria-label="Close voice controls" on:click=move |_|active.set(String::new())>"×"</button></div><p>{move||format!("{} · {}",mic_state.get(),voice_runtime.get())}</p><button type="button" class="ayra-inline-action" on:click=move |_|start_mic()>{move||if mic_state.get()=="Listening"{"Stop listening"}else{"Start browser dictation"}}</button><label for="shared-language">"Language"</label><select id="shared-language" aria-label="Voice language" prop:value=move||language.get() on:change=move|event|{let value=event_target_value(&event);language.set(value.clone());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_language",&value);}}><option value="auto">"Auto"</option><option value="en">"English"</option><option value="hi">"Hindi"</option></select><label><input type="checkbox" prop:checked=move||voice_muted.get() on:change=move|event|{let muted=event_target::<web_sys::HtmlInputElement>(&event).checked();voice_muted.set(muted);if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_voice_muted",if muted{"true"}else{"false"});}}/>"Mute spoken replies"</label><small>"Voice capture uses browser SpeechRecognition; spoken replies use local Kokoro with audio-reactive avatar movement, with browser speech as fallback."</small></div></Show>
@@ -1639,6 +1722,16 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
     let push_event=move|kind:&'static str,text:String| events.update(|items|items.insert(0,SystemEvent{kind,text,timestamp:system_timestamp()}));
     spawn_local(async move{if let Ok((_,overview))=api::<OverviewResponse>("GET","/api/super-admin/overview",None,None).await{pending_approvals.set(Some(overview.pending_approvals));}});
 
+fn task_status_class(status: &str) -> &'static str {
+    match status {
+        "queued" => "queued",
+        "running" => "running",
+        "completed" => "completed",
+        "failed" => "failed",
+        _ => "unknown",
+    }
+}
+
     let load_project=std::sync::Arc::new(move||{let project_id=selected_project.get();files.set(Vec::new());tasks.set(Vec::new());preview.set(None);streaming_reply.set(String::new());load_ayra_history(project_id.clone(),selected_project,messages,history_status,notice);if project_id.is_empty(){return;}let f=project_id.clone();let t=project_id.clone();spawn_local(async move{let url=format!("/api/development/projects/{f}/files");if let Ok((_,v))=api::<Vec<DevelopmentFileEntry>>("GET",&url,None,None).await{files.set(v);}let url=format!("/api/development/projects/{t}/tasks");if let Ok((_,v))=api::<Vec<DevelopmentTaskEntry>>("GET",&url,None,None).await{tasks.set(v);}});});
     let load_project_for_projects=load_project.clone();
     let load_projects=std::sync::Arc::new(move||{let load_project=load_project_for_projects.clone();spawn_local(async move{match api::<Vec<DevelopmentProjectEntry>>("GET","/api/development/projects",None,None).await{Ok((_,value))=>{let stored=web_sys::window().and_then(|w|w.local_storage().ok().flatten()).and_then(|s|s.get_item("ayra_selected_project").ok().flatten());let current=selected_project.get();let selected=if value.iter().any(|p|p.id==current){current}else if stored.as_ref().is_some_and(|id|value.iter().any(|p|p.id==*id)){stored.unwrap()}else{value.first().map(|p|p.id.clone()).unwrap_or_default()};selected_project.set(selected.clone());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){if selected.is_empty(){let _=storage.remove_item("ayra_selected_project");}else{let _=storage.set_item("ayra_selected_project",&selected);}}projects.set(value);load_project();},Err(message)=>notice.set(message)}});});
@@ -1652,6 +1745,42 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
     let create_project_callback=Callback::new(move |_: ()| create_project_handler());
     let load_project_for_upload=load_project.clone();
     let on_file_change=move|ev:leptos::ev::Event|{let input=event_target::<web_sys::HtmlInputElement>(&ev);let Some(file)=input.files().and_then(|files|files.get(0))else{return};input.set_value("");let project_id=selected_project.get();if project_id.is_empty(){notice.set("Select or create a project before uploading.".to_owned());return;}let token=csrf.get();let name=file.name();let size=file.size() as i64;let load_project=load_project_for_upload.clone();notice.set(format!("Uploading {} ({})...",name,format_bytes(size)));ayra_action.set(format!("Uploading {}",name));spawn_local(async move{match upload_file_api(&project_id,&file,&token).await{Ok(metadata)=>{let short=metadata.sha256.chars().take(12).collect::<String>();let message=format!("Uploaded {} (sha256 {})",metadata.filename,short);notice.set(message.clone());push_event("SYSTEM",message);ayra_action.set("Idle".to_owned());load_project();},Err(message)=>{notice.set(message.clone());push_event("SYSTEM",message);ayra_action.set("Idle".to_owned());}}});};
+    let active_tool_for_task_poll=active_tool;
+    let selected_project_for_task_poll=selected_project;
+    let tasks_for_task_poll=tasks;
+    let messages_for_task_poll=messages;
+    let notice_for_task_poll=notice;
+    if let Some(window)=web_sys::window(){
+        let poll=Closure::wrap(Box::new(move||{
+            if active_tool_for_task_poll.get()!="task"{return;}
+            let project_id=selected_project_for_task_poll.get();
+            if project_id.is_empty(){return;}
+            let expected_project=project_id.clone();
+            spawn_local(async move{
+                let tasks_url=format!("/api/development/projects/{project_id}/tasks");
+                match api::<Vec<DevelopmentTaskEntry>>("GET",&tasks_url,None,None).await{
+                    Ok((_,value)) if selected_project_for_task_poll.get()==expected_project=>tasks_for_task_poll.set(value),
+                    Ok(_)=>{},
+                    Err(error) if selected_project_for_task_poll.get()==expected_project=>notice_for_task_poll.set(error),
+                    Err(_)=>{},
+                }
+                let history_url=format!("/api/development/projects/{expected_project}/ayra/messages");
+                match api::<Vec<AyraMessageEntry>>("GET",&history_url,None,None).await{
+                    Ok((_,history)) if selected_project_for_task_poll.get()==expected_project=>messages_for_task_poll.set(history),
+                    Ok(_)=>{},
+                    Err(error) if selected_project_for_task_poll.get()==expected_project=>notice_for_task_poll.set(format!("Conversation history unavailable: {error}")),
+                    Err(_)=>{},
+                }
+            });
+        }) as Box<dyn FnMut()>);
+        if let Ok(interval)=window.set_interval_with_callback_and_timeout_and_arguments_0(poll.as_ref().unchecked_ref(),5000){
+            TASK_POLL_HANDLERS.with(|handlers|{handlers.borrow_mut().insert(interval,poll);});
+            on_cleanup(move||{
+                if let Some(window)=web_sys::window(){window.clear_interval_with_handle(interval);}
+                TASK_POLL_HANDLERS.with(|handlers|{handlers.borrow_mut().remove(&interval);});
+            });
+        }
+    }
     let open_file_picker=move||{if selected_project.get().is_empty(){notice.set("Select or create a project before uploading.".to_owned());return;}notice.set("Choose a file to upload. The Uploads API is live.".to_owned());if let Some(input)=web_sys::window().and_then(|w|w.document()).and_then(|d|d.get_element_by_id("development-file-input")).and_then(|e|e.dyn_into::<web_sys::HtmlInputElement>().ok()){input.click();}else{notice.set("File picker unavailable.".to_owned());}};
 
     let read_file=move|file:DevelopmentFileEntry|{let project_id=selected_project.get();let file_id=file.id.clone();let limit=if file.size_bytes<=65_536{file.size_bytes.max(1) as usize}else{64};spawn_local(async move{let url=format!("/api/development/projects/{project_id}/files/{file_id}/content?offset=0&limit={limit}");match api::<DevelopmentFileContentResponse>("GET",&url,None,None).await{Ok((_,value))=>{let message=if value.encoding=="text"{format!("Read {} ({} bytes)",value.filename,value.bytes_read)}else{format!("Read {} ({} bytes, sha256 {}, first chunk {})",value.filename,value.size_bytes,value.sha256.chars().take(12).collect::<String>(),value.preview.chars().take(128).collect::<String>())};preview.set(Some(value));notice.set(message.clone());push_event("SYSTEM",message);},Err(message)=>notice.set(message)}});};
@@ -1796,7 +1925,47 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
                     <textarea aria-label="Memory text" placeholder="Add memory..." on:focus=move |_|voice_target.set("memory".to_owned()) prop:value=move||memory_text.get() on:input=move|ev|memory_text.set(event_target_value(&ev))></textarea><button type="button" class="ayra-inline-action" on:click=move |_|{let body=serde_json::to_string(&CreateAyraMemoryRequest{content:memory_text.get(),category:if memory_category.get().is_empty(){None}else{Some(memory_category.get())},project_id:if selected_project.get().is_empty(){None}else{Some(selected_project.get())}}).unwrap();let token=csrf.get();spawn_local(async move{if let Ok((_,_))=api::<AyraMemoryEntry>("POST","/api/development/memory",Some(&body),Some(&token)).await{memory_text.set(String::new());if let Ok((_,items))=api::<Vec<AyraMemoryEntry>>("GET","/api/development/memory?limit=100&offset=0",None,None).await{memories.set(items);}}else{notice.set("Memory could not be saved".to_owned());}});}>"Save memory"</button>
                     <button type="button" class="ayra-inline-action" on:click=move |_|{let offset=memory_offset.get();spawn_local(async move{if let Ok((_,items))=api::<Vec<AyraMemoryEntry>>("GET",&format!("/api/development/memory?limit=100&offset={offset}"),None,None).await{memory_offset.set(offset+items.len() as i64);memories.update(|current|current.extend(items));}});}>"Load more memories"</button>
                     {move||memories.get().into_iter().map(|memory|{let id=memory.id.clone();view!{<div class="ayra-memory-row"><p>{memory.content.clone()}</p><button type="button" title="Delete memory" on:click=move |_|{let id=id.clone();let token=csrf.get();spawn_local(async move{let url=format!("/api/development/memory/{id}");if let Ok((_,value))=api::<serde_json::Value>("DELETE",&url,Some("{}"),Some(&token)).await{let _=value;if let Ok((_,items))=api::<Vec<AyraMemoryEntry>>("GET","/api/development/memory?limit=100&offset=0",None,None).await{memories.set(items);}}});}>"Delete"</button></div>}}).collect_view()}</div></Show>
-                <Show when=move||active_tool.get()=="task" fallback=||()><div class="ayra-inline-tool" role="dialog" aria-modal="true"><div class="ayra-inline-tool-head"><strong>"DAY TASKS"</strong><button type="button" aria-label="Close" on:click=move |_|active_tool.set(String::new())>"×"</button></div><input aria-label="Scheduled time" type="time" prop:value=move||batch_tasks_time.get() on:input=move|ev|batch_tasks_time.set(event_target_value(&ev))/><textarea aria-label="Full day tasks" placeholder="One task per line..." on:focus=move |_|voice_target.set("batch_tasks".to_owned()) prop:value=move||batch_tasks_text.get() on:input=move|ev|batch_tasks_text.set(event_target_value(&ev))></textarea><button type="button" class="ayra-inline-action" on:click=move |_|{let project=selected_project.get();if project.is_empty(){notice.set("Select a project first".to_owned());return;}let batch_items=batch_tasks_text.get().lines().map(str::trim).filter(|v|!v.is_empty()).map(|title|BatchDevelopmentTaskItem{title:title.to_owned(),description:None,scheduled_for:if batch_tasks_time.get().is_empty(){None}else{Some(batch_tasks_time.get())}}).collect::<Vec<_>>();if batch_items.is_empty(){notice.set("Enter at least one task".to_owned());return;}let body=serde_json::to_string(&BatchDevelopmentTaskRequest{tasks:batch_items}).unwrap();let token=csrf.get();spawn_local(async move{let url=format!("/api/development/projects/{project}/tasks/batch");if let Ok((_,value))=api::<Vec<DevelopmentTaskEntry>>("POST",&url,Some(&body),Some(&token)).await{batch_tasks_text.set(String::new());notice.set(format!("{} tasks queued (runtime not connected)",value.len()));let task_url=format!("/api/development/projects/{project}/tasks");if let Ok((_,items))=api::<Vec<DevelopmentTaskEntry>>("GET",&task_url,None,None).await{tasks.set(items);}}});}>"Add All Tasks to AYRA"</button>{move||if tasks.get().is_empty(){view!{<p>"No queued tasks yet."</p>}.into_any()}else{tasks.get().into_iter().take(20).map(|task|view!{<div class="ayra-mini-task"><strong>{task.title}</strong><small>{task.status}</small></div>}).collect_view().into_any()}}</div></Show>
+                <Show when=move||active_tool.get()=="task" fallback=||()>
+                    <div class="ayra-inline-tool" role="dialog" aria-modal="true">
+                        <div class="ayra-inline-tool-head"><strong>"DAY TASKS"</strong><button type="button" aria-label="Close" on:click=move |_|active_tool.set(String::new())>"×"</button></div>
+                        <input aria-label="Scheduled time" type="time" prop:value=move||batch_tasks_time.get() on:input=move|ev|batch_tasks_time.set(event_target_value(&ev))/>
+                        <textarea aria-label="Full day tasks" placeholder="One task per line..." on:focus=move |_|voice_target.set("batch_tasks".to_owned()) prop:value=move||batch_tasks_text.get() on:input=move|ev|batch_tasks_text.set(event_target_value(&ev))></textarea>
+                        <button type="button" class="ayra-inline-action" on:click=move |_|{
+                            let project=selected_project.get();
+                            if project.is_empty(){notice.set("Select a project first".to_owned());return;}
+                            let batch_items=batch_tasks_text.get().lines().map(str::trim).filter(|v|!v.is_empty()).map(|title|BatchDevelopmentTaskItem{title:title.to_owned(),description:None,scheduled_for:if batch_tasks_time.get().is_empty(){None}else{Some(batch_tasks_time.get())}}).collect::<Vec<_>>();
+                            if batch_items.is_empty(){notice.set("Enter at least one task".to_owned());return;}
+                            let body=serde_json::to_string(&BatchDevelopmentTaskRequest{tasks:batch_items}).unwrap();
+                            let token=csrf.get();
+                            spawn_local(async move{
+                                let url=format!("/api/development/projects/{project}/tasks/batch");
+                                match api::<Vec<DevelopmentTaskEntry>>("POST",&url,Some(&body),Some(&token)).await{
+                                    Ok((_,value))=>{
+                                        batch_tasks_text.set(String::new());
+                                        notice.set(format!("{} tasks added to the queue.",value.len()));
+                                        let task_url=format!("/api/development/projects/{project}/tasks");
+                                        match api::<Vec<DevelopmentTaskEntry>>("GET",&task_url,None,None).await{
+                                            Ok((_,items))=>tasks.set(items),
+                                            Err(error)=>notice.set(error),
+                                        }
+                                    }
+                                    Err(error)=>notice.set(error),
+                                }
+                            });
+                        }>"Add All Tasks to AYRA"</button>
+                        {move||if tasks.get().is_empty(){view!{<p>"No tasks for this project."</p>}.into_any()}else{tasks.get().into_iter().take(20).map(|task|{
+                            let status_class=format!("task-status-badge {}",task_status_class(&task.status));
+                            view!{
+                                <div class="ayra-mini-task">
+                                    <div class="ayra-mini-task-heading"><strong>{task.title}</strong><span class={status_class}>{task.status}</span></div>
+                                    {task.note.map(|note|view!{<small class="ayra-mini-task-note">{note}</small>})}
+                                    {task.completed_at.map(|completed_at|view!{<small class="ayra-mini-task-meta">{"Completed "}{completed_at}</small>})}
+                                    {(task.retries>0).then(||view!{<small class="ayra-mini-task-meta">{format!("Retries: {}",task.retries)}</small>})}
+                                </div>
+                            }
+                        }).collect_view().into_any()}}
+                    </div>
+                </Show>
                 <Show when=move||active_tool.get()=="mic" fallback=||()><div class="ayra-inline-tool" role="dialog" aria-modal="true"><div class="ayra-inline-tool-head"><strong>"MIC / SPEAKER"</strong><button type="button" aria-label="Close" on:click=move |_|active_tool.set(String::new())>"×"</button></div><p>{move||if ayra_state.get()=="listening"{"Listening — speak now."}else if ayra_state.get()=="speaking"{"Speaking reply via browser."}else{"Idle — tap Mic to listen or AYRA reply will speak when available."}}</p><label class="ayra-inline-toggle"><input type="checkbox" aria-label="Mute spoken replies" prop:checked=move||voice_muted.get() on:change=move|event|{let muted=event_target::<web_sys::HtmlInputElement>(&event).checked();voice_muted.set(muted);if let Some(storage)=web_sys::window().and_then(|window|window.local_storage().ok().flatten()){let _=storage.set_item("ayra_voice_muted",if muted{"true"}else{"false"});}}/>"Mute spoken replies"</label><small>"Browser voice support is real; no fake audio state."</small></div></Show>
                 <section class="ayra-panel-output">
                     <div class="agent-output-heading"><span>"AGENT OUTPUT"</span><small>"SYSTEM"</small></div>

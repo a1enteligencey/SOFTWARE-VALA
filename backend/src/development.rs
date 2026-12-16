@@ -60,6 +60,9 @@ struct TaskRecord {
     status: String,
     note: Option<String>,
     scheduled_for: Option<String>,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+    retries: i64,
     created_at: String,
     updated_at: String,
 }
@@ -77,8 +80,7 @@ pub struct ReadQuery {
 }
 
 async fn audit(state: &AppState, action: &str, actor: &str, details: Option<&str>) {
-    let _ = sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES (?, ?, ?, 'success', ?, ?)")
-        .bind(Uuid::new_v4().to_string()).bind(action).bind(actor).bind(details).bind(now()).execute(&state.db).await;
+    crate::audit::record_best_effort(&state.db, action, Some(actor), "success", details).await;
 }
 
 fn projects_root() -> PathBuf {
@@ -155,11 +157,16 @@ async fn create_project(
     let name = req.name.trim();
     if name.is_empty() || name.len() > 120 { return Err(api_error(StatusCode::BAD_REQUEST, "project name must be 1-120 characters")); }
     let id = Uuid::new_v4().to_string();
+    let timestamp = now();
+    let mut tx = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     sqlx::query("INSERT INTO projects(id,name,owner_email,status,created_at) VALUES (?, ?, ?, 'active', ?)")
-        .bind(&id).bind(name).bind(&actor.email).bind(now()).execute(&state.db).await
+        .bind(&id).bind(name).bind(&actor.email).bind(&timestamp).execute(&mut *tx).await
         .map_err(|_| api_error(StatusCode::CONFLICT, "project already exists"))?;
-    audit(&state, "project.created", &actor.email, Some(&format!("project={id} name={name}"))).await;
-    Ok((StatusCode::CREATED, Json(DevelopmentProjectEntry { id, name:name.to_owned(), status:"active".to_owned(), created_at:now() })))
+    crate::audit::record(&mut tx, "project.created", Some(&actor.email), "success", Some(&format!("project={id}")))
+        .await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    tx.commit().await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "project creation failed"))?;
+    Ok((StatusCode::CREATED, Json(DevelopmentProjectEntry { id, name:name.to_owned(), status:"active".to_owned(), created_at:timestamp })))
 }
 
 async fn list_files(
@@ -224,14 +231,32 @@ async fn upload_file(
     }
     let sha256 = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
     let storage_path = final_path.to_string_lossy().to_string();
-    if let Err(_) = sqlx::query("INSERT INTO uploaded_files(id,project_id,filename,mime,size_bytes,sha256,storage_path,uploaded_by,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(&file_id).bind(&project_id).bind(&filename).bind(mime.as_deref()).bind(total as i64).bind(&sha256).bind(&storage_path).bind(&actor.email).bind(now())
-        .execute(&state.db).await {
+    let created_at = now();
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            let _ = fs::remove_file(&final_path).await;
+            return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"));
+        }
+    };
+    if sqlx::query("INSERT INTO uploaded_files(id,project_id,filename,mime,size_bytes,sha256,storage_path,uploaded_by,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&file_id).bind(&project_id).bind(&filename).bind(mime.as_deref()).bind(total as i64).bind(&sha256).bind(&storage_path).bind(&actor.email).bind(&created_at)
+        .execute(&mut *tx).await.is_err() {
+        drop(tx);
         let _ = fs::remove_file(&final_path).await;
         return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"));
     }
-    audit(&state, "upload.completed", &actor.email, Some(&format!("project={project_id} file={file_id} size={total} sha256={sha256}"))).await;
-    Ok((StatusCode::CREATED, Json(UploadedFileMetadata { id:file_id, filename, mime, size_bytes:total as i64, sha256, created_at:now() })))
+    if crate::audit::record(&mut tx, "upload.completed", Some(&actor.email), "success", Some(&format!("project={project_id} file={file_id} size={total} sha256={sha256}")))
+        .await.is_err() {
+        drop(tx);
+        let _ = fs::remove_file(&final_path).await;
+        return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"));
+    }
+    if tx.commit().await.is_err() {
+        let _ = fs::remove_file(&final_path).await;
+        return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, "upload transaction could not be committed"));
+    }
+    Ok((StatusCode::CREATED, Json(UploadedFileMetadata { id:file_id, filename, mime, size_bytes:total as i64, sha256, created_at })))
 }
 
 async fn file_record(state: &AppState, project_id: &str, file_id: &str, actor_email: &str) -> Result<FileRecord, (StatusCode, Json<ApiError>)> {
@@ -346,20 +371,24 @@ async fn create_task(
     let description = req.description.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(|v| v.chars().take(4000).collect::<String>());
     let id = Uuid::new_v4().to_string();
     let timestamp = now();
-    sqlx::query("INSERT INTO tasks(id,project_id,title,description,status,note,created_by,created_at,updated_at) VALUES (?, ?, ?, ?, 'queued', 'Queued; execution requires an available task runner.', ?, ?, ?)")
-        .bind(&id).bind(&project_id).bind(title).bind(description.as_deref()).bind(&actor.email).bind(&timestamp).bind(&timestamp).execute(&state.db).await
+    let mut tx = state.db.begin().await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    audit(&state, "task.queued", &actor.email, Some(&format!("project={project_id} task={id} title={title}"))).await;
-    Ok((StatusCode::CREATED, Json(DevelopmentTaskEntry { id, project_id, title:title.to_owned(), description, status:"queued".to_owned(), note:Some("Queued; execution requires an available task runner.".to_owned()), scheduled_for:None, created_at:timestamp.clone(), updated_at:timestamp })))
+    sqlx::query("INSERT INTO tasks(id,project_id,title,description,status,note,created_by,created_at,updated_at) VALUES (?, ?, ?, ?, 'queued', 'Queued for AYRA task runner.', ?, ?, ?)")
+        .bind(&id).bind(&project_id).bind(title).bind(description.as_deref()).bind(&actor.email).bind(&timestamp).bind(&timestamp).execute(&mut *tx).await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    crate::audit::record(&mut tx, "task.queued", Some(&actor.email), "success", Some(&format!("project={project_id} task={id}")))
+        .await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    tx.commit().await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "task queue save failed"))?;
+    Ok((StatusCode::CREATED, Json(DevelopmentTaskEntry { id, project_id, title:title.to_owned(), description, status:"queued".to_owned(), note:Some("Queued for AYRA task runner.".to_owned()), scheduled_for:None, started_at:None, completed_at:None, retries:0, created_at:timestamp.clone(), updated_at:timestamp })))
 }
 
 async fn list_tasks(
     State(state): State<AppState>, headers: HeaderMap, Path(project_id): Path<String>,
 ) -> Result<Json<Vec<DevelopmentTaskEntry>>, (StatusCode, Json<ApiError>)> {
     let (_, _) = require_project(&state, &headers, &project_id).await?;
-    let rows = sqlx::query_as::<_, TaskRecord>("SELECT id,project_id,title,description,status,note,scheduled_for,created_at,updated_at FROM tasks WHERE project_id=? ORDER BY created_at DESC")
+    let rows = sqlx::query_as::<_, TaskRecord>("SELECT id,project_id,title,description,status,note,scheduled_for,started_at,completed_at,retries,created_at,updated_at FROM tasks WHERE project_id=? ORDER BY created_at DESC")
         .bind(project_id).fetch_all(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    Ok(Json(rows.into_iter().map(|r| DevelopmentTaskEntry { id:r.id, project_id:r.project_id, title:r.title, description:r.description, status:r.status, note:r.note, scheduled_for:r.scheduled_for, created_at:r.created_at, updated_at:r.updated_at }).collect()))
+    Ok(Json(rows.into_iter().map(|r| DevelopmentTaskEntry { id:r.id, project_id:r.project_id, title:r.title, description:r.description, status:r.status, note:r.note, scheduled_for:r.scheduled_for, started_at:r.started_at, completed_at:r.completed_at, retries:r.retries, created_at:r.created_at, updated_at:r.updated_at }).collect()))
 }
 
 pub fn router(state: AppState) -> Router {
@@ -451,7 +480,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
         let task: DevelopmentTaskEntry = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
         assert_eq!(task.status, "queued");
-        assert!(task.note.unwrap().contains("requires an available task runner"));
+        assert!(task.note.unwrap().contains("Queued for AYRA task runner"));
 
         let response = app.clone().oneshot(request(Method::GET, &format!("/api/development/projects/{}/tasks", project.id), Some(&owner), false, Body::empty())).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);

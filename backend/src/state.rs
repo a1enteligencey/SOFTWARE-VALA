@@ -15,6 +15,9 @@ pub struct LoginWindow { pub attempts: u8, pub reset_at: Instant }
 
 impl AppState {
     pub async fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
+        if std::env::var("AYRA_VAULT_SECRET").ok().is_none_or(|value| value.trim().is_empty()) {
+            tracing::warn!("AYRA_VAULT_SECRET not configured — key vault disabled");
+        }
         let db_path = std::env::var("AYRAAI_DATABASE_PATH").unwrap_or_else(|_| "/var/lib/ayraai/ayraai.db".to_owned());
         let db = db::connect(&db_path).await?;
         db::migrate(&db).await?;

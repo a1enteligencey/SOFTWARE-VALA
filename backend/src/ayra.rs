@@ -628,12 +628,11 @@ async fn create_message_inner(
     let task_id = if let Some(title) = task_title.as_deref() {
         let id = Uuid::new_v4().to_string();
         let timestamp = now();
-        sqlx::query("INSERT INTO tasks(id,project_id,title,description,status,note,created_by,created_at,updated_at) VALUES(?,?,?,NULL,'queued','Queued from AYRA; execution pending',?,?,?)")
+        sqlx::query("INSERT INTO tasks(id,project_id,title,description,status,note,created_by,created_at,updated_at) VALUES(?,?,?,NULL,'queued','Queued for AYRA task runner.',?,?,?)")
             .bind(&id).bind(&project_id).bind(title).bind(&actor.email).bind(&timestamp).bind(&timestamp).execute(&mut *tx).await
             .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "task could not be queued"))?;
-        sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?, 'task.queued', ?, 'success', ?, ?)")
-            .bind(Uuid::new_v4().to_string()).bind(&actor.email).bind(format!("project={project_id} task={id}" )).bind(now()).execute(&mut *tx).await
-            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "task audit could not be written"))?;
+        crate::audit::record(&mut tx, "task.queued", Some(&actor.email), "success", Some(&format!("project={project_id} task={id}")))
+            .await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
         Some(id)
     } else { None };
     let profile_memory_id = save_client_profile(&mut tx, &actor.email, name, work).await
@@ -644,14 +643,12 @@ async fn create_message_inner(
         _ => None,
     };
     if let Some(memory_id) = profile_memory_id.as_deref() {
-        sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?, 'memory.profile_saved', ?, 'success', ?, ?)")
-            .bind(Uuid::new_v4().to_string()).bind(&actor.email).bind(format!("memory={memory_id} source=ayra_onboarding")).bind(now()).execute(&mut *tx).await
-            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "memory audit could not be written"))?;
+        crate::audit::record(&mut tx, "memory.profile_saved", Some(&actor.email), "success", Some(&format!("memory={memory_id} source=ayra_onboarding")))
+            .await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
     }
     if let Some(memory_id) = goal_memory_id.as_deref() {
-        sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?, 'memory.goal_saved', ?, 'success', ?, ?)")
-            .bind(Uuid::new_v4().to_string()).bind(&actor.email).bind(format!("memory={memory_id} project={project_id} source=ayra_task" )).bind(now()).execute(&mut *tx).await
-            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "task memory audit could not be written"))?;
+        crate::audit::record(&mut tx, "memory.goal_saved", Some(&actor.email), "success", Some(&format!("memory={memory_id} project={project_id} source=ayra_task")))
+            .await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
     }
     let message_id = Uuid::new_v4().to_string();
     let task_id_for_db = task_id.as_deref();
@@ -660,9 +657,8 @@ async fn create_message_inner(
         .bind(&message_id).bind(&project_id).bind(&req.input_mode).bind(text).bind(detected).bind(&translated).bind(&reply).bind(reply_lang).bind(task_id_for_db).bind(&note).bind(now()).execute(&mut *tx).await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "conversation could not be saved"))?;
     let audit_details = format!("project={project_id} message={message_id} mode={} lang={detected} memories={} task={}", req.input_mode, memories.len(), task_id.is_some());
-    sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?, 'ayra.message', ?, 'success', ?, ?)")
-        .bind(Uuid::new_v4().to_string()).bind(&actor.email).bind(audit_details).bind(now()).execute(&mut *tx).await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "message audit could not be written"))?;
+    crate::audit::record(&mut tx, "ayra.message", Some(&actor.email), "success", Some(&audit_details))
+        .await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
     tx.commit().await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "conversation transaction could not be committed"))?;
 
     Ok(AyraMessageResponse {

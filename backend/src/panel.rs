@@ -1,9 +1,9 @@
-use crate::{auth,state::AppState};
+use crate::{auth, audit, state::AppState, task_runner};
 use axum::{body::{Body,Bytes},extract::{Path,Query,State},http::{HeaderMap,StatusCode},response::Response,routing::{delete,get,post},Json,Router};
 use ayraai_shared::{ApiError,AyraKeyEntry,AyraKeyReveal,AyraMemoryEntry,BatchDevelopmentTaskRequest,CreateAyraKeyRequest,CreateAyraMemoryRequest,DevelopmentTaskEntry};
 use base64::{engine::general_purpose::STANDARD,Engine};
 use chacha20poly1305::{aead::{Aead,KeyInit},ChaCha20Poly1305,Key,Nonce};
-use chrono::Utc;
+use chrono::{NaiveTime, Utc};
 use rand::RngCore;
 use serde::Deserialize;
 use sha2::{Digest,Sha256};
@@ -14,9 +14,33 @@ use tokio::sync::Mutex;
 
 fn api_error(status:StatusCode,message:&str)->(StatusCode,Json<ApiError>){(status,Json(ApiError{error:message.to_owned()}))}
 fn now()->String{Utc::now().to_rfc3339()}
-fn vault_cipher()->ChaCha20Poly1305{let secret=std::env::var("AYRA_VAULT_SECRET").unwrap_or_else(|_|"AYRA_VAULT_DEV_SECRET_CHANGE_ME".to_owned());let hash=Sha256::digest(secret.as_bytes());ChaCha20Poly1305::new(Key::from_slice(&hash))}
-fn encrypt_password(password:&str)->String{let cipher=vault_cipher();let mut nonce_bytes=[0u8;12];rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);let nonce=Nonce::from_slice(&nonce_bytes);let bytes=cipher.encrypt(nonce,password.as_bytes()).unwrap_or_default();format!("{}:{}",STANDARD.encode(nonce_bytes),STANDARD.encode(bytes))}
-fn decrypt_password(encoded:&str)->Option<String>{let (nonce,ciphertext)=encoded.split_once(':')?;let cipher=vault_cipher();let nonce_bytes=STANDARD.decode(nonce).ok()?;let nonce=Nonce::from_slice(&nonce_bytes);let bytes=cipher.decrypt(nonce,STANDARD.decode(ciphertext).ok()?.as_ref()).ok()?;String::from_utf8(bytes).ok()}
+const VAULT_DISABLED_MESSAGE: &str =
+    "Key Vault disabled — AYRA_VAULT_SECRET not configured in /etc/ayraai/backend.env";
+
+fn vault_cipher() -> Result<ChaCha20Poly1305, ()> {
+    let secret = std::env::var("AYRA_VAULT_SECRET")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or(())?;
+    let hash = Sha256::digest(secret.as_bytes());
+    Ok(ChaCha20Poly1305::new(Key::from_slice(&hash)))
+}
+
+fn encrypt_password(cipher: &ChaCha20Poly1305, password: &str) -> Result<String, ()> {
+    let mut nonce_bytes = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let bytes = cipher.encrypt(nonce, password.as_bytes()).map_err(|_| ())?;
+    Ok(format!("{}:{}", STANDARD.encode(nonce_bytes), STANDARD.encode(bytes)))
+}
+
+fn decrypt_password(cipher: &ChaCha20Poly1305, encoded: &str) -> Option<String> {
+    let (nonce, ciphertext) = encoded.split_once(':')?;
+    let nonce_bytes = STANDARD.decode(nonce).ok()?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let bytes = cipher.decrypt(nonce, STANDARD.decode(ciphertext).ok()?.as_ref()).ok()?;
+    String::from_utf8(bytes).ok()
+}
 
 #[derive(Debug,FromRow)]
 struct KeyRecord{id:String,label:String,key_type:String,url:Option<String>,username:Option<String>,created_at:String}
@@ -24,17 +48,287 @@ struct KeyRecord{id:String,label:String,key_type:String,url:Option<String>,usern
 struct MemoryRecord{id:String,project_id:Option<String>,content:String,category:Option<String>,created_at:String}
 
 async fn list_keys(State(state):State<AppState>,headers:HeaderMap)->Result<Json<Vec<AyraKeyEntry>>,(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;let rows=sqlx::query_as::<_,KeyRecord>("SELECT id,label,key_type,url,username,created_at FROM ayra_keys WHERE owner_email=? ORDER BY created_at DESC").bind(&actor.email).fetch_all(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;Ok(Json(rows.into_iter().map(|r|AyraKeyEntry{id:r.id,label:r.label,key_type:r.key_type,url:r.url,username:r.username,has_password:true,password_masked:"••••••".to_owned(),created_at:r.created_at}).collect()))}
-async fn create_key(State(state):State<AppState>,headers:HeaderMap,Json(req):Json<CreateAyraKeyRequest>)->Result<(StatusCode,Json<AyraKeyEntry>),(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}let label=req.label.trim();let password=req.password.trim();if label.is_empty()||password.is_empty()||label.len()>200||password.len()>4096||!matches!(req.key_type.as_str(),"social"|"ai_api"|"asset"|"other"){return Err(api_error(StatusCode::BAD_REQUEST,"valid label, password and key type required"));}if let Some(project)=&req.project_id{let exists:bool=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM projects WHERE id=? AND owner_email=?").bind(project).bind(&actor.email).fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?>0;if !exists{return Err(api_error(StatusCode::NOT_FOUND,"project not found"));}}let id=Uuid::new_v4().to_string();let timestamp=now();sqlx::query("INSERT INTO ayra_keys(id,owner_email,project_id,label,key_type,url,username,password_enc,created_at) VALUES(?,?,?,?,?,?,?,?,?)").bind(&id).bind(&actor.email).bind(req.project_id.as_deref()).bind(label).bind(&req.key_type).bind(req.url.as_deref()).bind(req.username.as_deref()).bind(encrypt_password(password)).bind(&timestamp).execute(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("key.created").bind(&actor.email).bind("success").bind(format!("key={id} type={}",req.key_type)).bind(now()).execute(&state.db).await;Ok((StatusCode::CREATED,Json(AyraKeyEntry{id,label:label.to_owned(),key_type:req.key_type,url:req.url,username:req.username,has_password:true,password_masked:"••••••".to_owned(),created_at:timestamp})))}
-async fn delete_key(State(state):State<AppState>,headers:HeaderMap,Path(id):Path<String>)->Result<(StatusCode,Json<serde_json::Value>),(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}let result=sqlx::query("DELETE FROM ayra_keys WHERE id=? AND owner_email=?").bind(&id).bind(&actor.email).execute(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;if result.rows_affected()==0{return Err(api_error(StatusCode::NOT_FOUND,"key not found"));}let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("key.deleted").bind(&actor.email).bind("success").bind(format!("key={id}")).bind(now()).execute(&state.db).await;Ok((StatusCode::OK,Json(serde_json::json!({"status":"deleted","id":id}))))}
-async fn reveal_key(State(state):State<AppState>,headers:HeaderMap,Path(id):Path<String>)->Result<Json<AyraKeyReveal>,(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}let row:Option<(String,)>=sqlx::query_as("SELECT password_enc FROM ayra_keys WHERE id=? AND owner_email=?").bind(&id).bind(&actor.email).fetch_optional(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;let (encoded,)=row.ok_or_else(||api_error(StatusCode::NOT_FOUND,"key not found"))?;let password=decrypt_password(&encoded).ok_or_else(||api_error(StatusCode::INTERNAL_SERVER_ERROR,"key decrypt failed"))?;let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("key.revealed").bind(&actor.email).bind("success").bind(format!("key={id}")).bind(now()).execute(&state.db).await;Ok(Json(AyraKeyReveal{id,password}))}
+async fn create_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateAyraKeyRequest>,
+) -> Result<(StatusCode, Json<AyraKeyEntry>), (StatusCode, Json<ApiError>)> {
+    let actor = auth::require_admin(&state, &headers).await?;
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    let cipher = vault_cipher().map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, VAULT_DISABLED_MESSAGE))?;
+    let label = req.label.trim();
+    let password = req.password.trim();
+    if label.is_empty() || password.is_empty() || label.len() > 200 || password.len() > 4096
+        || !matches!(req.key_type.as_str(), "social" | "ai_api" | "asset" | "other")
+    {
+        return Err(api_error(StatusCode::BAD_REQUEST, "valid label, password and key type required"));
+    }
+    if let Some(project) = &req.project_id {
+        let exists: bool = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM projects WHERE id=? AND owner_email=?",
+        )
+        .bind(project)
+        .bind(&actor.email)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?
+            > 0;
+        if !exists {
+            return Err(api_error(StatusCode::NOT_FOUND, "project not found"));
+        }
+    }
+    let encrypted = encrypt_password(&cipher, password)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "key encryption failed"))?;
+    let id = Uuid::new_v4().to_string();
+    let timestamp = now();
+    let mut tx = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    sqlx::query("INSERT INTO ayra_keys(id,owner_email,project_id,label,key_type,url,username,password_enc,created_at) VALUES(?,?,?,?,?,?,?,?,?)")
+        .bind(&id).bind(&actor.email).bind(req.project_id.as_deref()).bind(label).bind(&req.key_type)
+        .bind(req.url.as_deref()).bind(req.username.as_deref()).bind(encrypted).bind(&timestamp)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    audit::record(&mut tx, "key.created", Some(&actor.email), "success", Some(&format!("key={id}")))
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    tx.commit().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "key save failed"))?;
+    Ok((StatusCode::CREATED, Json(AyraKeyEntry {
+        id, label: label.to_owned(), key_type: req.key_type, url: req.url, username: req.username,
+        has_password: true, password_masked: "••••••".to_owned(), created_at: timestamp,
+    })))
+}
+
+async fn delete_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ApiError>)> {
+    let actor = auth::require_admin(&state, &headers).await?;
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    vault_cipher().map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, VAULT_DISABLED_MESSAGE))?;
+    let mut tx = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let result = sqlx::query("DELETE FROM ayra_keys WHERE id=? AND owner_email=?")
+        .bind(&id).bind(&actor.email).execute(&mut *tx).await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    if result.rows_affected() == 0 {
+        return Err(api_error(StatusCode::NOT_FOUND, "key not found"));
+    }
+    audit::record(&mut tx, "key.deleted", Some(&actor.email), "success", Some(&format!("key={id}")))
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    tx.commit().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "key deletion failed"))?;
+    Ok((StatusCode::OK, Json(serde_json::json!({"status":"deleted","id":id}))))
+}
+
+async fn reveal_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<AyraKeyReveal>, (StatusCode, Json<ApiError>)> {
+    let actor = auth::require_admin(&state, &headers).await?;
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    let cipher = vault_cipher().map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, VAULT_DISABLED_MESSAGE))?;
+    let mut tx = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT password_enc FROM ayra_keys WHERE id=? AND owner_email=?",
+    )
+    .bind(&id).bind(&actor.email).fetch_optional(&mut *tx).await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let (encoded,) = row.ok_or_else(|| api_error(StatusCode::NOT_FOUND, "key not found"))?;
+    let password = decrypt_password(&cipher, &encoded)
+        .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "key decrypt failed"))?;
+    audit::record(&mut tx, "key.revealed", Some(&actor.email), "success", Some(&format!("key={id}")))
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    tx.commit().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    Ok(Json(AyraKeyReveal { id, password }))
+}
 
 #[derive(Debug,Deserialize)]
 struct MemoryQuery{project_id:Option<String>,limit:Option<i64>,offset:Option<i64>}
 async fn list_memory(State(state):State<AppState>,headers:HeaderMap,Query(q):Query<MemoryQuery>)->Result<Json<Vec<AyraMemoryEntry>>,(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;let limit=q.limit.unwrap_or(100).clamp(1,500);let offset=q.offset.unwrap_or(0).max(0);let rows=if let Some(project)=q.project_id{sqlx::query_as::<_,MemoryRecord>("SELECT id,project_id,content,category,created_at FROM ayra_memories WHERE owner_email=? AND project_id=? ORDER BY created_at DESC LIMIT ? OFFSET ?").bind(&actor.email).bind(project).bind(limit).bind(offset).fetch_all(&state.db).await}else{sqlx::query_as::<_,MemoryRecord>("SELECT id,project_id,content,category,created_at FROM ayra_memories WHERE owner_email=? ORDER BY created_at DESC LIMIT ? OFFSET ?").bind(&actor.email).bind(limit).bind(offset).fetch_all(&state.db).await}.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;Ok(Json(rows.into_iter().map(|r|AyraMemoryEntry{id:r.id,content:r.content,category:r.category,project_id:r.project_id,created_at:r.created_at}).collect()))}
-async fn create_memory(State(state):State<AppState>,headers:HeaderMap,Json(req):Json<CreateAyraMemoryRequest>)->Result<(StatusCode,Json<AyraMemoryEntry>),(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}let content=req.content.trim();if content.is_empty()||content.len()>20000{return Err(api_error(StatusCode::BAD_REQUEST,"memory content must be 1-20000 characters"));}if let Some(project)=&req.project_id{let exists:bool=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM projects WHERE id=? AND owner_email=?").bind(project).bind(&actor.email).fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?>0;if !exists{return Err(api_error(StatusCode::NOT_FOUND,"project not found"));}}let id=Uuid::new_v4().to_string();let timestamp=now();sqlx::query("INSERT INTO ayra_memories(id,owner_email,project_id,content,category,created_at) VALUES(?,?,?,?,?,?)").bind(&id).bind(&actor.email).bind(req.project_id.as_deref()).bind(content).bind(req.category.as_deref()).bind(&timestamp).execute(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("memory.created").bind(&actor.email).bind("success").bind(format!("memory={id}")).bind(now()).execute(&state.db).await;Ok((StatusCode::CREATED,Json(AyraMemoryEntry{id,content:content.to_owned(),category:req.category,project_id:req.project_id,created_at:timestamp})))}
-async fn delete_memory(State(state):State<AppState>,headers:HeaderMap,Path(id):Path<String>)->Result<(StatusCode,Json<serde_json::Value>),(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}let result=sqlx::query("DELETE FROM ayra_memories WHERE id=? AND owner_email=?").bind(&id).bind(&actor.email).execute(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;if result.rows_affected()==0{return Err(api_error(StatusCode::NOT_FOUND,"memory not found"));}let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("memory.deleted").bind(&actor.email).bind("success").bind(format!("memory={id}")).bind(now()).execute(&state.db).await;Ok((StatusCode::OK,Json(serde_json::json!({"status":"deleted","id":id}))))}
+async fn create_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateAyraMemoryRequest>,
+) -> Result<(StatusCode, Json<AyraMemoryEntry>), (StatusCode, Json<ApiError>)> {
+    let actor = auth::require_admin(&state, &headers).await?;
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    let content = req.content.trim();
+    if content.is_empty() || content.len() > 20000 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "memory content must be 1-20000 characters"));
+    }
+    if let Some(project) = &req.project_id {
+        let exists: bool = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM projects WHERE id=? AND owner_email=?",
+        )
+        .bind(project)
+        .bind(&actor.email)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?
+            > 0;
+        if !exists {
+            return Err(api_error(StatusCode::NOT_FOUND, "project not found"));
+        }
+    }
+    let id = Uuid::new_v4().to_string();
+    let timestamp = now();
+    let mut tx = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    sqlx::query("INSERT INTO ayra_memories(id,owner_email,project_id,content,category,created_at) VALUES(?,?,?,?,?,?)")
+        .bind(&id)
+        .bind(&actor.email)
+        .bind(req.project_id.as_deref())
+        .bind(content)
+        .bind(req.category.as_deref())
+        .bind(&timestamp)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    audit::record(&mut tx, "memory.created", Some(&actor.email), "success", Some(&format!("memory={id}")))
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    tx.commit().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "memory save failed"))?;
+    Ok((StatusCode::CREATED, Json(AyraMemoryEntry {
+        id,
+        content: content.to_owned(),
+        category: req.category,
+        project_id: req.project_id,
+        created_at: timestamp,
+    })))
+}
 
-async fn batch_tasks(State(state):State<AppState>,headers:HeaderMap,Path(project_id):Path<String>,Json(req):Json<BatchDevelopmentTaskRequest>)->Result<(StatusCode,Json<Vec<DevelopmentTaskEntry>>),(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}let exists:bool=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM projects WHERE id=? AND owner_email=?").bind(&project_id).bind(&actor.email).fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?>0;if !exists{return Err(api_error(StatusCode::NOT_FOUND,"project not found"));}if req.tasks.is_empty()||req.tasks.len()>500{return Err(api_error(StatusCode::BAD_REQUEST,"batch must contain 1-500 tasks"));}let mut rows=Vec::new();for item in req.tasks{let title=item.title.trim();if title.is_empty()||title.len()>500{return Err(api_error(StatusCode::BAD_REQUEST,"task title must be 1-500 characters"));}let id=Uuid::new_v4().to_string();let timestamp=now();let description=item.description.as_deref().map(str::trim).filter(|v|!v.is_empty()).map(|v|v.chars().take(4000).collect::<String>());sqlx::query("INSERT INTO tasks(id,project_id,title,description,status,note,scheduled_for,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)").bind(&id).bind(&project_id).bind(title).bind(description.as_deref()).bind("queued").bind("agent runtime not connected (Ollama unavailable)").bind(item.scheduled_for.as_deref()).bind(&actor.email).bind(&timestamp).bind(&timestamp).execute(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("task.batch_queued").bind(&actor.email).bind("success").bind(format!("project={project_id} task={id} title={title}")).bind(now()).execute(&state.db).await;rows.push(DevelopmentTaskEntry{id,project_id:project_id.clone(),title:title.to_owned(),description,status:"queued".to_owned(),note:Some("agent runtime not connected (Ollama unavailable)".to_owned()),scheduled_for:item.scheduled_for,created_at:timestamp.clone(),updated_at:timestamp});}let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("task.batch_queued").bind(&actor.email).bind("success").bind(format!("project={project_id} count={}",rows.len())).bind(now()).execute(&state.db).await;Ok((StatusCode::CREATED,Json(rows)))}
+async fn delete_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ApiError>)> {
+    let actor = auth::require_admin(&state, &headers).await?;
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    let mut tx = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let result = sqlx::query("DELETE FROM ayra_memories WHERE id=? AND owner_email=?")
+        .bind(&id)
+        .bind(&actor.email)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    if result.rows_affected() == 0 {
+        return Err(api_error(StatusCode::NOT_FOUND, "memory not found"));
+    }
+    audit::record(&mut tx, "memory.deleted", Some(&actor.email), "success", Some(&format!("memory={id}")))
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    tx.commit().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "memory deletion failed"))?;
+    Ok((StatusCode::OK, Json(serde_json::json!({"status":"deleted","id":id}))))
+}
+
+async fn batch_tasks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(req): Json<BatchDevelopmentTaskRequest>,
+) -> Result<(StatusCode, Json<Vec<DevelopmentTaskEntry>>), (StatusCode, Json<ApiError>)> {
+    let actor = auth::require_admin(&state, &headers).await?;
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    let exists: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM projects WHERE id=? AND owner_email=?",
+    )
+    .bind(&project_id).bind(&actor.email).fetch_one(&state.db).await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))? > 0;
+    if !exists {
+        return Err(api_error(StatusCode::NOT_FOUND, "project not found"));
+    }
+    if req.tasks.is_empty() || req.tasks.len() > 500 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "batch must contain 1-500 tasks"));
+    }
+
+    let scheduled_at = Utc::now();
+    let mut validated = Vec::with_capacity(req.tasks.len());
+    for (index, item) in req.tasks.into_iter().enumerate() {
+        let title = item.title.trim();
+        if title.is_empty() {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                &format!("tasks[{}].title is required", index + 1),
+            ));
+        }
+        if title.len() > 500 {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                &format!("tasks[{}].title must be at most 500 characters", index + 1),
+            ));
+        }
+        let scheduled_for = item.scheduled_for.as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if scheduled_for.is_some_and(|value| NaiveTime::parse_from_str(value, "%H:%M").is_err()) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                &format!("tasks[{}].scheduled_for must use HH:MM format", index + 1),
+            ));
+        }
+        validated.push((
+            title.to_owned(),
+            item.description.as_deref().map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.chars().take(4000).collect::<String>()),
+            task_runner::normalize_scheduled_for(scheduled_for, scheduled_at),
+        ));
+    }
+
+    let mut tx = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let mut rows = Vec::with_capacity(validated.len());
+    for (title, description, scheduled_for) in validated {
+        let id = Uuid::new_v4().to_string();
+        let timestamp = now();
+        sqlx::query("INSERT INTO tasks(id,project_id,title,description,status,note,scheduled_for,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+            .bind(&id).bind(&project_id).bind(&title).bind(description.as_deref()).bind("queued")
+            .bind("Queued for AYRA task runner.").bind(scheduled_for.as_deref()).bind(&actor.email)
+            .bind(&timestamp).bind(&timestamp).execute(&mut *tx).await
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+        rows.push(DevelopmentTaskEntry {
+            id, project_id: project_id.clone(), title, description, status: "queued".to_owned(),
+            note: Some("Queued for AYRA task runner.".to_owned()), scheduled_for,
+            started_at: None, completed_at: None, retries: 0,
+            created_at: timestamp.clone(), updated_at: timestamp,
+        });
+    }
+    audit::record(
+        &mut tx,
+        "task.batch_queued",
+        Some(&actor.email),
+        "success",
+        Some(&format!("project={project_id} count={}", rows.len())),
+    )
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    tx.commit().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "task batch save failed"))?;
+    Ok((StatusCode::CREATED, Json(rows)))
+}
 
 
 const WHISPER_TINY_MODEL: &str = "/var/lib/ayraai/models/whisper/ggml-tiny.bin";
@@ -275,23 +569,64 @@ mod tests {
     use tokio::sync::Mutex;
     use tower::ServiceExt;
 
+    static VAULT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     async fn test_state(root: &TempDir) -> AppState { let db=db::connect(root.path().join("test.db").to_str().unwrap()).await.unwrap(); db::migrate(&db).await.unwrap(); AppState{db,bootstrap_token:None,login_attempts:Arc::new(Mutex::new(HashMap::new()))} }
     async fn seed_owner(state:&AppState,email:&str)->String { let id=Uuid::new_v4().to_string(); sqlx::query("INSERT INTO super_admins(id,email,password_hash,role,created_at) VALUES(?,?,?, ?,?)").bind(&id).bind(email).bind("test").bind("super_admin").bind(now()).execute(&state.db).await.unwrap(); let session=Uuid::new_v4().to_string(); sqlx::query("INSERT INTO sessions(id,admin_id,actor_kind,expires_at,created_at) VALUES(?,?,?,?,?)").bind(&session).bind(&id).bind("super_admin").bind("2099-01-01T00:00:00Z").bind(now()).execute(&state.db).await.unwrap(); session }
     fn request(method:Method,uri:&str,session:Option<&str>,csrf:bool,body:impl Into<Body>)->Request<Body>{let mut b=Request::builder().method(method.clone()).uri(uri);if method==Method::POST||method==Method::DELETE{b=b.header("content-type","application/json");}let mut cookies=Vec::new();if let Some(s)=session{cookies.push(format!("ayra_session={s}"));}if csrf{cookies.push("ayra_csrf=test-csrf".to_owned());b=b.header("x-csrf-token","test-csrf");}if !cookies.is_empty(){b=b.header("cookie",cookies.join("; "));}b.body(body.into()).unwrap()}
 
     #[tokio::test]
-    async fn panel_keys_memory_and_batch_task_guards(){let root=tempfile::tempdir().unwrap();let state=test_state(&root).await;let owner=seed_owner(&state,"owner@example.test").await;let other=seed_owner(&state,"other@example.test").await;let app=app::router(state.clone());
+    async fn panel_keys_memory_and_batch_task_guards(){let _vault_lock=VAULT_ENV_LOCK.lock().unwrap();let previous_secret=std::env::var_os("AYRA_VAULT_SECRET");unsafe{std::env::set_var("AYRA_VAULT_SECRET","test-only-vault-secret");}let root=tempfile::tempdir().unwrap();let state=test_state(&root).await;let owner=seed_owner(&state,"owner@example.test").await;let other=seed_owner(&state,"other@example.test").await;let app=app::router(state.clone());
         let response=app.clone().oneshot(request(Method::POST,"/api/development/projects",Some(&owner),true,Body::from(r#"{"name":"Panel Project"}"#))).await.unwrap();assert_eq!(response.status(),StatusCode::CREATED);let project:ayraai_shared::DevelopmentProjectEntry=serde_json::from_slice(&to_bytes(response.into_body(),1_048_576).await.unwrap()).unwrap();
         let response=app.clone().oneshot(request(Method::POST,"/api/development/keys",Some(&owner),true,Body::from(r#"{"label":"Social","key_type":"social","url":"https://example.test","username":"boss","password":"secret-value","project_id":null}"#))).await.unwrap();assert_eq!(response.status(),StatusCode::CREATED);let key:AyraKeyEntry=serde_json::from_slice(&to_bytes(response.into_body(),1_048_576).await.unwrap()).unwrap();assert_eq!(key.password_masked,"••••••");
         let response=app.clone().oneshot(request(Method::GET,"/api/development/keys",Some(&owner),false,Body::empty())).await.unwrap();assert_eq!(response.status(),StatusCode::OK);let keys:Vec<AyraKeyEntry>=serde_json::from_slice(&to_bytes(response.into_body(),1_048_576).await.unwrap()).unwrap();assert_eq!(keys.len(),1);assert_eq!(keys[0].password_masked,"••••••");
         let response=app.clone().oneshot(request(Method::GET,&format!("/api/development/keys/{}/reveal",key.id),Some(&owner),true,Body::empty())).await.unwrap();assert_eq!(response.status(),StatusCode::OK);let reveal:AyraKeyReveal=serde_json::from_slice(&to_bytes(response.into_body(),1_048_576).await.unwrap()).unwrap();assert_eq!(reveal.password,"secret-value");
         let response=app.clone().oneshot(request(Method::POST,"/api/development/memory",Some(&owner),true,Body::from(r#"{"content":"Remember this","category":"context","project_id":null}"#))).await.unwrap();assert_eq!(response.status(),StatusCode::CREATED);let memory:AyraMemoryEntry=serde_json::from_slice(&to_bytes(response.into_body(),1_048_576).await.unwrap()).unwrap();
         let response=app.clone().oneshot(request(Method::GET,"/api/development/memory?limit=10&offset=0",Some(&owner),false,Body::empty())).await.unwrap();assert_eq!(response.status(),StatusCode::OK);let memories:Vec<AyraMemoryEntry>=serde_json::from_slice(&to_bytes(response.into_body(),1_048_576).await.unwrap()).unwrap();assert_eq!(memories.len(),1);
-        let batch=format!(r#"{{"tasks":[{{"title":"Task 1"}},{{"title":"Task 2"}},{{"title":"Task 3","scheduled_for":"09:00"}}]}}"#);let response=app.clone().oneshot(request(Method::POST,&format!("/api/development/projects/{}/tasks/batch",project.id),Some(&owner),true,Body::from(batch))).await.unwrap();assert_eq!(response.status(),StatusCode::CREATED);let tasks:Vec<DevelopmentTaskEntry>=serde_json::from_slice(&to_bytes(response.into_body(),1_048_576).await.unwrap()).unwrap();assert_eq!(tasks.len(),3);assert!(tasks.iter().all(|t|t.status=="queued"&&t.note.as_deref().unwrap_or_default().contains("Ollama unavailable")));
+        let invalid_batch=r#"{"tasks":[{"title":"First"},{"title":" "},{"title":"Third"}]}"#;let response=app.clone().oneshot(request(Method::POST,&format!("/api/development/projects/{}/tasks/batch",project.id),Some(&owner),true,Body::from(invalid_batch))).await.unwrap();assert_eq!(response.status(),StatusCode::BAD_REQUEST);let invalid:ApiError=serde_json::from_slice(&to_bytes(response.into_body(),1_048_576).await.unwrap()).unwrap();assert_eq!(invalid.error,"tasks[2].title is required");let task_count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE project_id=?").bind(&project.id).fetch_one(&state.db).await.unwrap();assert_eq!(task_count,0);
+        let batch=format!(r#"{{"tasks":[{{"title":"Task 1"}},{{"title":"Task 2"}},{{"title":"Task 3","scheduled_for":"09:00"}}]}}"#);let response=app.clone().oneshot(request(Method::POST,&format!("/api/development/projects/{}/tasks/batch",project.id),Some(&owner),true,Body::from(batch))).await.unwrap();assert_eq!(response.status(),StatusCode::CREATED);let tasks:Vec<DevelopmentTaskEntry>=serde_json::from_slice(&to_bytes(response.into_body(),1_048_576).await.unwrap()).unwrap();assert_eq!(tasks.len(),3);assert!(tasks.iter().all(|t|t.status=="queued"&&t.note.as_deref().unwrap_or_default().contains("task runner")));
         let response=app.clone().oneshot(request(Method::DELETE,&format!("/api/development/memory/{}",memory.id),Some(&owner),true,Body::empty())).await.unwrap();assert_eq!(response.status(),StatusCode::OK);
         let response=app.clone().oneshot(request(Method::DELETE,&format!("/api/development/keys/{}",key.id),Some(&owner),true,Body::empty())).await.unwrap();assert_eq!(response.status(),StatusCode::OK);
         let response=app.clone().oneshot(request(Method::GET,"/api/development/keys",Some(&other),false,Body::empty())).await.unwrap();assert_eq!(response.status(),StatusCode::OK);let keys:Vec<AyraKeyEntry>=serde_json::from_slice(&to_bytes(response.into_body(),1_048_576).await.unwrap()).unwrap();assert!(keys.is_empty());
         let response=app.clone().oneshot(request(Method::POST,"/api/development/keys",Some(&owner),false,Body::from(r#"{"label":"X","key_type":"other","password":"x"}"#))).await.unwrap();assert_eq!(response.status(),StatusCode::FORBIDDEN);
+        match previous_secret{Some(secret)=>unsafe{std::env::set_var("AYRA_VAULT_SECRET",secret)},None=>unsafe{std::env::remove_var("AYRA_VAULT_SECRET")}}
+    }
+
+    #[tokio::test]
+    async fn missing_vault_secret_returns_honest_service_unavailable() {
+        let _vault_lock = VAULT_ENV_LOCK.lock().unwrap();
+        let previous_secret = std::env::var_os("AYRA_VAULT_SECRET");
+        unsafe {
+            std::env::remove_var("AYRA_VAULT_SECRET");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(&root).await;
+        let owner = seed_owner(&state, "owner@example.test").await;
+        let response = app::router(state.clone())
+            .oneshot(request(
+                Method::POST,
+                "/api/development/keys",
+                Some(&owner),
+                true,
+                Body::from(
+                    r#"{"label":"Test","key_type":"other","password":"not-a-real-secret"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: ApiError =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap())
+                .unwrap();
+        match previous_secret {
+            Some(secret) => unsafe { std::env::set_var("AYRA_VAULT_SECRET", secret) },
+            None => unsafe { std::env::remove_var("AYRA_VAULT_SECRET") },
+        }
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body.error,
+            "Key Vault disabled — AYRA_VAULT_SECRET not configured in /etc/ayraai/backend.env"
+        );
     }
 
     #[tokio::test]

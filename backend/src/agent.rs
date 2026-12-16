@@ -779,9 +779,14 @@ async fn queue_task(
 ) -> Result<String, (StatusCode, Json<ApiError>)> {
     let id = uuid::Uuid::new_v4().to_string();
     let timestamp = chrono::Utc::now().to_rfc3339();
-    sqlx::query("INSERT INTO tasks(id,project_id,title,description,status,note,created_by,created_at,updated_at) VALUES (?, ?, ?, NULL, 'queued', 'Queued by Ayra; execution requires an available task runner.', ?, ?, ?)")
-        .bind(&id).bind(project_id).bind(title).bind(owner_email).bind(&timestamp).bind(&timestamp).execute(&state.db).await
+    let mut tx = state.db.begin().await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "task queue unavailable"))?;
+    sqlx::query("INSERT INTO tasks(id,project_id,title,description,status,note,created_by,created_at,updated_at) VALUES (?, ?, ?, NULL, 'queued', 'Queued for AYRA task runner.', ?, ?, ?)")
+        .bind(&id).bind(project_id).bind(title).bind(owner_email).bind(&timestamp).bind(&timestamp).execute(&mut *tx).await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "task could not be queued"))?;
+    crate::audit::record(&mut tx, "task.queued", Some(owner_email), "success", Some(&format!("project={project_id} task={id}")))
+        .await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    tx.commit().await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "task queue save failed"))?;
     Ok(id)
 }
 

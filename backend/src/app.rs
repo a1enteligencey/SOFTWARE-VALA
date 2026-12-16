@@ -1,4 +1,4 @@
-use crate::{auth, state::AppState};
+use crate::{auth, audit, state::AppState};
 use argon2::{Argon2, PasswordHasher};
 use argon2::password_hash::{rand_core::OsRng, SaltString};
 use axum::{extract::{Path, Query, State}, http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode}, response::IntoResponse, routing::{get, post}, Json, Router};
@@ -12,9 +12,25 @@ use uuid::Uuid;
 
 fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<ApiError>) { (status, Json(ApiError { error: message.to_owned() })) }
 fn now() -> String { Utc::now().to_rfc3339() }
-async fn audit(state: &AppState, action: &str, actor: Option<&str>, result: &str, details: Option<&str>) {
-    let _ = sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES (?, ?, ?, ?, ?, ?)")
-        .bind(Uuid::new_v4().to_string()).bind(action).bind(actor).bind(result).bind(details).bind(now()).execute(&state.db).await;
+async fn audit(
+    state: &AppState,
+    action: &str,
+    actor: Option<&str>,
+    result: &str,
+    details: Option<&str>,
+) -> Result<(), (StatusCode, Json<ApiError>)> {
+    let mut transaction = state.db.begin().await.map_err(|error| {
+        tracing::error!(action, reason = %error, "audit log write failed");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed")
+    })?;
+    audit::record(&mut transaction, action, actor, result, details)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await.map_err(|error| {
+        tracing::error!(action, reason = %error, "audit log write failed");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed")
+    })?;
+    Ok(())
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
@@ -80,9 +96,13 @@ async fn create_approval(State(state): State<AppState>, headers: HeaderMap, Json
     if req.title.trim().is_empty() || req.description.trim().is_empty() { return Err(api_error(StatusCode::BAD_REQUEST, "title and description are required")); }
     let id = Uuid::new_v4().to_string();
     let payload = serde_json::to_string(&req.payload_json).map_err(|_| api_error(StatusCode::BAD_REQUEST, "payload_json must be valid JSON"))?;
+    let mut transaction = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     sqlx::query("INSERT INTO boss_approvals(id,title,description,requested_by,payload_json,status,created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)")
-        .bind(&id).bind(req.title.trim()).bind(req.description.trim()).bind(&actor.email).bind(payload).bind(now()).execute(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    audit(&state, "approval.created", Some(&actor.email), "success", Some(&id)).await;
+        .bind(&id).bind(req.title.trim()).bind(req.description.trim()).bind(&actor.email).bind(payload).bind(now()).execute(&mut *transaction).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    audit::record(&mut transaction, "approval.created", Some(&actor.email), "success", Some(&id))
+        .await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "approval creation failed"))?;
     Ok((StatusCode::CREATED, Json(json!({"id":id,"status":"pending"}))))
 }
 
@@ -91,10 +111,14 @@ async fn approval_decision(State(state): State<AppState>, headers: HeaderMap, Pa
     if !auth::validate_csrf(&headers) { return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token")); }
     if !matches!(req.decision.as_str(), "approved" | "rejected") { return Err(api_error(StatusCode::BAD_REQUEST, "decision must be approved or rejected")); }
     if req.reason.trim().len() < 3 { return Err(api_error(StatusCode::BAD_REQUEST, "decision reason is required")); }
+    let mut transaction = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     let result = sqlx::query("UPDATE boss_approvals SET status=?,decision_reason=?,decided_by=?,decided_at=? WHERE id=? AND status='pending'")
-        .bind(&req.decision).bind(req.reason.trim()).bind(&actor.email).bind(now()).bind(&id).execute(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+        .bind(&req.decision).bind(req.reason.trim()).bind(&actor.email).bind(now()).bind(&id).execute(&mut *transaction).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     if result.rows_affected() == 0 { return Err(api_error(StatusCode::NOT_FOUND, "pending approval not found")); }
-    audit(&state, "approval.decision", Some(&actor.email), "success", Some(&format!("approval={} decision={}",id,req.decision))).await;
+    audit::record(&mut transaction, "approval.decision", Some(&actor.email), "success", Some(&format!("approval={} decision={}",id,req.decision)))
+        .await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "approval decision failed"))?;
     Ok((StatusCode::OK, Json(json!({"status":"updated"}))))
 }
 
@@ -163,7 +187,7 @@ async fn ceo_refresh(State(state): State<AppState>, headers: HeaderMap) -> Resul
     let actor=auth::require_admin(&state,&headers).await?;
     if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}
     refresh_ceo(&state).await?;
-    audit(&state,"ceo.refresh_checks",Some(&actor.email),"success",None).await;
+    audit(&state,"ceo.refresh_checks",Some(&actor.email),"success",None).await?;
     ceo_overview(State(state),headers).await
 }
 
@@ -177,8 +201,13 @@ async fn ceo_registry_upsert(State(state): State<AppState>, headers: HeaderMap, 
     let actor=auth::require_admin(&state,&headers).await?;
     if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}
     if !matches!(req.kind.as_str(),"model"|"agent"|"tool") || !matches!(req.status.as_str(),"connected"|"unavailable"|"not_configured") {return Err(api_error(StatusCode::BAD_REQUEST,"invalid registry kind or status"));}
-    upsert_registry(&state,&req.kind,&req.name,&req.provider,&req.status,req.notes.as_deref()).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
-    audit(&state,"ceo.registry_upsert",Some(&actor.email),"success",Some(&format!("kind={} name={}",req.kind,req.name))).await;
+    let mut transaction=state.db.begin().await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+    sqlx::query("INSERT INTO ceo_registry(id,kind,name,provider,status,last_checked_at,notes,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(kind,name,provider) DO UPDATE SET status=excluded.status,last_checked_at=excluded.last_checked_at,notes=excluded.notes")
+        .bind(Uuid::new_v4().to_string()).bind(&req.kind).bind(&req.name).bind(&req.provider).bind(&req.status).bind(now()).bind(req.notes.as_deref()).bind(now())
+        .execute(&mut *transaction).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+    audit::record(&mut transaction,"ceo.registry_upsert",Some(&actor.email),"success",Some(&format!("kind={} name={}",req.kind,req.name))).await
+        .map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"audit log write failed"))?;
+    transaction.commit().await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"registry update failed"))?;
     Ok((StatusCode::OK,Json(json!({"status":"updated"}))))
 }
 
@@ -193,8 +222,10 @@ async fn create_tenant(State(state): State<AppState>, headers: HeaderMap, Json(r
     if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}
     if req.name.trim().is_empty() || !matches!(req.tenant_type.as_str(),"reseller"|"franchise"|"client") || !req.owner_email.contains('@') {return Err(api_error(StatusCode::BAD_REQUEST,"valid name, type and owner email required"));}
     let id=Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO tenants(id,name,type,owner_email,status,created_at) VALUES (?, ?, ?, ?, 'active', ?)").bind(&id).bind(req.name.trim()).bind(&req.tenant_type).bind(req.owner_email.trim().to_lowercase()).bind(now()).execute(&state.db).await.map_err(|_|api_error(StatusCode::CONFLICT,"tenant already exists"))?;
-    audit(&state,"tenant.created",Some(&actor.email),"success",Some(&format!("tenant={} type={}",id,req.tenant_type))).await;
+    let mut transaction = state.db.begin().await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+    sqlx::query("INSERT INTO tenants(id,name,type,owner_email,status,created_at) VALUES (?, ?, ?, ?, 'active', ?)").bind(&id).bind(req.name.trim()).bind(&req.tenant_type).bind(req.owner_email.trim().to_lowercase()).bind(now()).execute(&mut *transaction).await.map_err(|_|api_error(StatusCode::CONFLICT,"tenant already exists"))?;
+    audit::record(&mut transaction,"tenant.created",Some(&actor.email),"success",Some(&format!("tenant={} type={}",id,req.tenant_type))).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"audit log write failed"))?;
+    transaction.commit().await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"tenant creation failed"))?;
     Ok((StatusCode::CREATED,Json(json!({"id":id,"status":"active"}))))
 }
 
@@ -211,8 +242,10 @@ async fn create_user(State(state): State<AppState>, headers: HeaderMap, Json(req
     if let Some(tenant_id)=&req.tenant_id { let exists:bool=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM tenants WHERE id=?").bind(tenant_id).fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?>0; if !exists{return Err(api_error(StatusCode::BAD_REQUEST,"tenant not found"));}}
     let salt=SaltString::generate(&mut OsRng); let hash=Argon2::default().hash_password(req.password.as_bytes(),&salt).map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"password hashing failed"))?.to_string();
     let id=Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,email,role,tenant_id,password_hash,status,created_at) VALUES (?, ?, ?, ?, ?, 'active', ?)").bind(&id).bind(req.email.trim().to_lowercase()).bind(&req.role).bind(&req.tenant_id).bind(hash).bind(now()).execute(&state.db).await.map_err(|_|api_error(StatusCode::CONFLICT,"user already exists"))?;
-    audit(&state,"user.created",Some(&actor.email),"success",Some(&format!("user={} role={}",id,req.role))).await;
+    let mut transaction = state.db.begin().await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+    sqlx::query("INSERT INTO users(id,email,role,tenant_id,password_hash,status,created_at) VALUES (?, ?, ?, ?, ?, 'active', ?)").bind(&id).bind(req.email.trim().to_lowercase()).bind(&req.role).bind(&req.tenant_id).bind(hash).bind(now()).execute(&mut *transaction).await.map_err(|_|api_error(StatusCode::CONFLICT,"user already exists"))?;
+    audit::record(&mut transaction,"user.created",Some(&actor.email),"success",Some(&format!("user={} role={}",id,req.role))).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"audit log write failed"))?;
+    transaction.commit().await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"user creation failed"))?;
     Ok((StatusCode::CREATED,Json(json!({"id":id,"status":"active"}))))
 }
 

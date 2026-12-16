@@ -1,4 +1,4 @@
-use crate::state::AppState;
+use crate::{audit, state::AppState};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::password_hash::{rand_core::OsRng, SaltString};
 use axum::{extract::State, http::{HeaderMap, StatusCode}, Json};
@@ -38,9 +38,25 @@ fn validate_email(email: &str) -> bool {
     matches!(parts.next(), Some(local) if !local.is_empty()) && matches!(parts.next(), Some(domain) if domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')) && parts.next().is_none()
 }
 
-async fn audit(state: &AppState, action: &str, actor: Option<&str>, result: &str, details: Option<&str>) {
-    let _ = sqlx::query("INSERT INTO audit_logs(id, action, actor_email, result, details, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-        .bind(Uuid::new_v4().to_string()).bind(action).bind(actor).bind(result).bind(details).bind(now()).execute(&state.db).await;
+async fn audit(
+    state: &AppState,
+    action: &str,
+    actor: Option<&str>,
+    result: &str,
+    details: Option<&str>,
+) -> Result<(), (StatusCode, Json<ApiError>)> {
+    let mut transaction = state.db.begin().await.map_err(|db_error| {
+        tracing::error!(action, reason = %db_error, "audit log write failed");
+        error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed")
+    })?;
+    audit::record(&mut transaction, action, actor, result, details)
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await.map_err(|db_error| {
+        tracing::error!(action, reason = %db_error, "audit log write failed");
+        error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed")
+    })?;
+    Ok(())
 }
 
 pub async fn csrf_with_cookie(State(_state): State<AppState>, _headers: HeaderMap) -> Result<axum::response::Response, (StatusCode, Json<ApiError>)> {
@@ -55,16 +71,19 @@ pub async fn csrf_with_cookie(State(_state): State<AppState>, _headers: HeaderMa
 pub async fn setup(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<SetupRequest>) -> ApiResult<AuthResponse> {
     if !validate_csrf(&headers) { return Err(error(StatusCode::FORBIDDEN, "invalid CSRF token")); }
     let configured = state.bootstrap_token.as_deref().ok_or_else(|| error(StatusCode::FORBIDDEN, "bootstrap is not configured"))?;
-    if req.bootstrap_token != configured { audit(&state, "super_admin.bootstrap", Some(&req.email), "denied", Some("invalid bootstrap token")).await; return Err(error(StatusCode::FORBIDDEN, "invalid bootstrap token")); }
+    if req.bootstrap_token != configured { audit(&state, "super_admin.bootstrap", Some(&req.email), "denied", Some("invalid bootstrap token")).await?; return Err(error(StatusCode::FORBIDDEN, "invalid bootstrap token")); }
     if !validate_email(&req.email) || req.password.len() < 12 { return Err(error(StatusCode::BAD_REQUEST, "valid email and 12+ character password required")); }
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM super_admins").fetch_one(&state.db).await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    if count != 0 { audit(&state, "super_admin.bootstrap", Some(&req.email), "denied", Some("bootstrap already completed")).await; return Err(error(StatusCode::CONFLICT, "bootstrap already completed")); }
+    if count != 0 { audit(&state, "super_admin.bootstrap", Some(&req.email), "denied", Some("bootstrap already completed")).await?; return Err(error(StatusCode::CONFLICT, "bootstrap already completed")); }
     let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default().hash_password(req.password.as_bytes(), &salt).map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed"))?.to_string();
     let id = Uuid::new_v4().to_string();
+    let mut transaction = state.db.begin().await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     sqlx::query("INSERT INTO super_admins(id,email,password_hash,role,created_at) VALUES (?, ?, ?, 'super_admin', ?)")
-        .bind(&id).bind(req.email.trim().to_lowercase()).bind(hash).bind(now()).execute(&state.db).await.map_err(|_| error(StatusCode::CONFLICT, "account already exists"))?;
-    audit(&state, "super_admin.bootstrap", Some(&req.email), "success", None).await;
+        .bind(&id).bind(req.email.trim().to_lowercase()).bind(hash).bind(now()).execute(&mut *transaction).await.map_err(|_| error(StatusCode::CONFLICT, "account already exists"))?;
+    audit::record(&mut transaction, "super_admin.bootstrap", Some(&req.email), "success", None)
+        .await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "super-admin setup failed"))?;
     Ok(Json(AuthResponse { authenticated: false, user: None }))
 }
 
@@ -78,7 +97,7 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(req):
     let mut attempts = state.login_attempts.lock().await;
     let entry = attempts.entry(key.clone()).or_insert(crate::state::LoginWindow { attempts: 0, reset_at: Instant::now() + StdDuration::from_secs(900) });
     if entry.reset_at <= Instant::now() { entry.attempts = 0; entry.reset_at = Instant::now() + StdDuration::from_secs(900); }
-    if entry.attempts >= 5 { audit(&state, "auth.login", Some(&req.email), "rate_limited", None).await; return Err(error(StatusCode::TOO_MANY_REQUESTS, "too many login attempts")); }
+    if entry.attempts >= 5 { audit(&state, "auth.login", Some(&req.email), "rate_limited", None).await?; return Err(error(StatusCode::TOO_MANY_REQUESTS, "too many login attempts")); }
 
     let email = req.email.trim().to_lowercase();
     let super_row = sqlx::query("SELECT id,email,password_hash,role FROM super_admins WHERE email=?")
@@ -97,13 +116,16 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(req):
         (row.get::<String,_>("id"), row.get::<String,_>("email"), row.get::<String,_>("role"), "user".to_owned(), status == "active" && verify_hash(&hash, &req.password).await)
     } else { (String::new(), String::new(), String::new(), String::new(), false) };
 
-    if !valid { entry.attempts += 1; audit(&state, "auth.login", Some(&req.email), "denied", None).await; return Err(error(StatusCode::UNAUTHORIZED, "invalid credentials")); }
+    if !valid { entry.attempts += 1; audit(&state, "auth.login", Some(&req.email), "denied", None).await?; return Err(error(StatusCode::UNAUTHORIZED, "invalid credentials")); }
     entry.attempts = 0;
     drop(attempts);
     let session_id = random_token();
+    let mut transaction = state.db.begin().await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "session creation failed"))?;
     sqlx::query("INSERT INTO sessions(id,admin_id,actor_kind,expires_at,created_at) VALUES (?, ?, ?, ?, ?)")
-        .bind(&session_id).bind(&id).bind(&actor_kind).bind(session_expiry()).bind(now()).execute(&state.db).await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "session creation failed"))?;
-    audit(&state, "auth.login", Some(&email), "success", None).await;
+        .bind(&session_id).bind(&id).bind(&actor_kind).bind(session_expiry()).bind(now()).execute(&mut *transaction).await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "session creation failed"))?;
+    audit::record(&mut transaction, "auth.login", Some(&email), "success", None)
+        .await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "session creation failed"))?;
     let body = serde_json::to_string(&AuthResponse { authenticated: true, user: Some(AuthUser { id, email, role }) }).map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "response encoding failed"))?;
     let mut response = axum::response::Response::new(body.into());
     response.headers_mut().insert("content-type", "application/json".parse().unwrap());
@@ -128,8 +150,14 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<axum::response::Response, (StatusCode, Json<ApiError>)> {
     if !validate_csrf(&headers) { return Err(error(StatusCode::FORBIDDEN, "invalid CSRF token")); }
     let actor = current_actor(&state, &headers).await.ok_or_else(|| error(StatusCode::UNAUTHORIZED, "authentication required"))?;
-    if let Some(session) = cookie_value(&headers, "ayra_session") { let _ = sqlx::query("DELETE FROM sessions WHERE id=?").bind(session).execute(&state.db).await; }
-    audit(&state, "auth.logout", Some(&actor.email), "success", None).await;
+    let mut transaction = state.db.begin().await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "session revocation failed"))?;
+    if let Some(session) = cookie_value(&headers, "ayra_session") {
+        sqlx::query("DELETE FROM sessions WHERE id=?").bind(session).execute(&mut *transaction).await
+            .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "session revocation failed"))?;
+    }
+    audit::record(&mut transaction, "auth.logout", Some(&actor.email), "success", None)
+        .await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "session revocation failed"))?;
     let mut response = axum::response::Response::new("{}".into());
     response.headers_mut().insert("content-type", "application/json".parse().unwrap());
     response.headers_mut().insert("set-cookie", "ayra_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure".parse().unwrap());
@@ -143,3 +171,70 @@ pub async fn require_roles(state: &AppState, headers: &HeaderMap, roles: &[&str]
 }
 
 pub async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<AuthUser, (StatusCode, Json<ApiError>)> { require_roles(state, headers, &["super_admin"]).await }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db, state::LoginWindow};
+    use argon2::password_hash::{rand_core::OsRng, SaltString};
+    use std::{collections::HashMap, sync::Arc};
+    use tempfile::TempDir;
+    use tokio::sync::Mutex;
+
+    async fn test_state(root: &TempDir) -> AppState {
+        let db = db::connect(root.path().join("auth-audit.db").to_str().unwrap())
+            .await
+            .unwrap();
+        db::migrate(&db).await.unwrap();
+        AppState {
+            db,
+            bootstrap_token: None,
+            login_attempts: Arc::new(Mutex::new(HashMap::<String, LoginWindow>::new())),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_audit_write_rolls_back_critical_login() {
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(&root).await;
+        let email = "owner@example.test";
+        let password = "correct horse battery staple";
+        let hash = Argon2::default()
+            .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+            .unwrap()
+            .to_string();
+        sqlx::query("INSERT INTO super_admins(id,email,password_hash,role,created_at) VALUES('admin-id',?,?, 'super_admin',?)")
+            .bind(email)
+            .bind(hash)
+            .bind(now())
+            .execute(&state.db)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE audit_logs")
+            .execute(&state.db)
+            .await
+            .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", "ayra_csrf=test-token".parse().unwrap());
+        headers.insert("x-csrf-token", "test-token".parse().unwrap());
+        let error = login(
+            State(state.clone()),
+            headers,
+            Json(LoginRequest {
+                email: email.to_owned(),
+                password: password.to_owned(),
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.1 .0.error, "audit log write failed");
+        let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(sessions, 0);
+    }
+}

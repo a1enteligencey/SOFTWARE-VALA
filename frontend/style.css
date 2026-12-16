@@ -359,9 +359,15 @@ th { color:var(--muted); font-size:10px; letter-spacing:.08em; text-transform:up
 .ayra-inline-tool p,.ayra-inline-tool small { color:var(--subtext); font-size:11px; line-height:1.5; }
 .ayra-inline-toggle { display:flex; align-items:center; gap:9px; margin:14px 0; color:var(--text); font-size:13px; }
 .ayra-inline-toggle input { width:18px; height:18px; accent-color:var(--cyan); }
-.ayra-mini-task { display:flex; justify-content:space-between; gap:8px; padding:8px 0; border-top:1px solid rgba(255,255,255,.06); }
-.ayra-mini-task strong { font-size:10px; }
-.ayra-mini-task small { color:var(--success); }
+.ayra-mini-task { display:grid; gap:5px; padding:8px 0; border-top:1px solid rgba(255,255,255,.06); }
+.ayra-mini-task-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.ayra-mini-task strong { min-width:0; overflow-wrap:anywhere; font-size:10px; }
+.ayra-mini-task-note,.ayra-mini-task-meta { color:var(--muted); font-size:10px; line-height:1.4; }
+.task-status-badge { flex:0 0 auto; padding:3px 7px; border:1px solid var(--border); border-radius:999px; color:var(--subtext); background:rgba(255,255,255,.035); font-size:9px; font-weight:700; text-transform:uppercase; }
+.task-status-badge.queued { color:var(--warning); border-color:rgba(239,106,69,.28); }
+.task-status-badge.running { color:var(--cyan); border-color:rgba(52,152,219,.35); }
+.task-status-badge.completed { color:var(--success); border-color:rgba(93,249,192,.28); }
+.task-status-badge.failed { color:var(--error); border-color:rgba(231,76,60,.35); }
 @media (max-width:899px) { .ayra-action-row button { min-height:44px; } .ayra-inline-tool { bottom:178px; max-height:220px; } }
 
 

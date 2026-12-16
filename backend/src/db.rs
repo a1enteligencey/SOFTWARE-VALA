@@ -102,6 +102,11 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     add_column_if_missing(db, "boss_approvals", "decision_reason", "TEXT").await?;
     add_column_if_missing(db, "sessions", "actor_kind", "TEXT NOT NULL DEFAULT 'super_admin'").await?;
     add_column_if_missing(db, "tasks", "scheduled_for", "TEXT").await?;
+    add_column_if_missing(db, "tasks", "started_at", "TEXT").await?;
+    add_column_if_missing(db, "tasks", "completed_at", "TEXT").await?;
+    add_column_if_missing(db, "tasks", "result_json", "TEXT").await?;
+    add_column_if_missing(db, "tasks", "retries", "INTEGER NOT NULL DEFAULT 0").await?;
+    add_column_if_missing(db, "tasks", "next_check_at", "TEXT").await?;
     let session_foreign_keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_list('sessions')")
         .fetch_one(db).await?;
     if session_foreign_keys > 0 {
