@@ -14,7 +14,7 @@ The first Super Admin is created once through `POST /api/auth/setup`. The server
 
 ## Runtime checks
 
-CEO status is determined from real probes. `AYRAAI_OLLAMA_URL`, `AYRAAI_OPENHANDS_URL`, `AYRAAI_AGENT_ZERO_URL`, and `AYRAAI_BROWSER_URL` configure optional endpoints. Missing configuration is reported as `not_configured`; failed probes are `unavailable`.
+CEO status is determined from real probes. Ollama uses `AYRA_OLLAMA_URL` and `AYRA_OLLAMA_MODEL`; `AYRAAI_OPENHANDS_URL`, `AYRAAI_AGENT_ZERO_URL`, and `AYRAAI_BROWSER_URL` configure optional endpoints. Missing configuration is reported as `not_configured`; failed probes are `unavailable`.
 
 ## Build
 

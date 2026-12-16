@@ -36,7 +36,6 @@ fn now() -> String { Utc::now().to_rfc3339() }
 struct ProjectRecord {
     id: String,
     name: String,
-    owner_email: String,
     status: String,
     created_at: String,
 }
@@ -44,13 +43,11 @@ struct ProjectRecord {
 #[derive(Debug, FromRow)]
 struct FileRecord {
     id: String,
-    project_id: String,
     filename: String,
     mime: Option<String>,
     size_bytes: i64,
     sha256: String,
     storage_path: String,
-    uploaded_by: String,
     created_at: String,
 }
 
@@ -63,7 +60,6 @@ struct TaskRecord {
     status: String,
     note: Option<String>,
     scheduled_for: Option<String>,
-    created_by: String,
     created_at: String,
     updated_at: String,
 }
@@ -133,7 +129,7 @@ async fn require_project(
 ) -> Result<(AuthUser, ProjectRecord), (StatusCode, Json<ApiError>)> {
     let actor = auth::require_admin(state, headers).await?;
     let project = sqlx::query_as::<_, ProjectRecord>(
-        "SELECT id,name,owner_email,status,created_at FROM projects WHERE id=? AND owner_email=?",
+        "SELECT id,name,status,created_at FROM projects WHERE id=? AND owner_email=?",
     )
     .bind(project_id).bind(&actor.email).fetch_optional(&state.db).await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?
@@ -144,7 +140,7 @@ async fn require_project(
 async fn list_projects(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<DevelopmentProjectEntry>>, (StatusCode, Json<ApiError>)> {
     let actor = auth::require_admin(&state, &headers).await?;
     let rows = sqlx::query_as::<_, ProjectRecord>(
-        "SELECT id,name,owner_email,status,created_at FROM projects WHERE owner_email=? ORDER BY created_at DESC",
+        "SELECT id,name,status,created_at FROM projects WHERE owner_email=? ORDER BY created_at DESC",
     ).bind(actor.email).fetch_all(&state.db).await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     Ok(Json(rows.into_iter().map(|r| DevelopmentProjectEntry { id:r.id, name:r.name, status:r.status, created_at:r.created_at }).collect()))
@@ -171,7 +167,7 @@ async fn list_files(
 ) -> Result<Json<Vec<DevelopmentFileEntry>>, (StatusCode, Json<ApiError>)> {
     let (_, _) = require_project(&state, &headers, &project_id).await?;
     let rows = sqlx::query_as::<_, FileRecord>(
-        "SELECT id,project_id,filename,mime,size_bytes,sha256,storage_path,uploaded_by,created_at FROM uploaded_files WHERE project_id=? ORDER BY created_at DESC",
+        "SELECT id,filename,mime,size_bytes,sha256,storage_path,created_at FROM uploaded_files WHERE project_id=? ORDER BY created_at DESC",
     ).bind(project_id).fetch_all(&state.db).await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     Ok(Json(rows.into_iter().map(|r| DevelopmentFileEntry { id:r.id, filename:r.filename, mime:r.mime, size_bytes:r.size_bytes, sha256:r.sha256, created_at:r.created_at }).collect()))
@@ -240,7 +236,7 @@ async fn upload_file(
 
 async fn file_record(state: &AppState, project_id: &str, file_id: &str, actor_email: &str) -> Result<FileRecord, (StatusCode, Json<ApiError>)> {
     sqlx::query_as::<_, FileRecord>(
-        "SELECT f.id,f.project_id,f.filename,f.mime,f.size_bytes,f.sha256,f.storage_path,f.uploaded_by,f.created_at FROM uploaded_files f JOIN projects p ON p.id=f.project_id WHERE f.id=? AND f.project_id=? AND p.owner_email=?",
+        "SELECT f.id,f.filename,f.mime,f.size_bytes,f.sha256,f.storage_path,f.created_at FROM uploaded_files f JOIN projects p ON p.id=f.project_id WHERE f.id=? AND f.project_id=? AND p.owner_email=?",
     ).bind(file_id).bind(project_id).bind(actor_email).fetch_optional(&state.db).await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?
     .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "file not found"))
@@ -281,7 +277,7 @@ async fn export_zip(
 ) -> Result<Response, (StatusCode, Json<ApiError>)> {
     let (actor, project) = require_project(&state, &headers, &project_id).await?;
     let files = sqlx::query_as::<_, FileRecord>(
-        "SELECT id,project_id,filename,mime,size_bytes,sha256,storage_path,uploaded_by,created_at FROM uploaded_files WHERE project_id=? ORDER BY created_at",
+        "SELECT id,filename,mime,size_bytes,sha256,storage_path,created_at FROM uploaded_files WHERE project_id=? ORDER BY created_at",
     ).bind(&project_id).fetch_all(&state.db).await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     let mut included = Vec::new();
@@ -361,7 +357,7 @@ async fn list_tasks(
     State(state): State<AppState>, headers: HeaderMap, Path(project_id): Path<String>,
 ) -> Result<Json<Vec<DevelopmentTaskEntry>>, (StatusCode, Json<ApiError>)> {
     let (_, _) = require_project(&state, &headers, &project_id).await?;
-    let rows = sqlx::query_as::<_, TaskRecord>("SELECT id,project_id,title,description,status,note,scheduled_for,created_by,created_at,updated_at FROM tasks WHERE project_id=? ORDER BY created_at DESC")
+    let rows = sqlx::query_as::<_, TaskRecord>("SELECT id,project_id,title,description,status,note,scheduled_for,created_at,updated_at FROM tasks WHERE project_id=? ORDER BY created_at DESC")
         .bind(project_id).fetch_all(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     Ok(Json(rows.into_iter().map(|r| DevelopmentTaskEntry { id:r.id, project_id:r.project_id, title:r.title, description:r.description, status:r.status, note:r.note, scheduled_for:r.scheduled_for, created_at:r.created_at, updated_at:r.updated_at }).collect()))
 }

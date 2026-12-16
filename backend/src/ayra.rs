@@ -18,17 +18,23 @@ pub(crate) const TRANSLATION_LICENSE_NOTE: &str = "Apache-2.0 (commercial-safe)"
 const EN_HI_MODEL_PATH: &str = "/var/lib/ayraai/models/opus-mt-int16/en-hi";
 const HI_EN_MODEL_PATH: &str = "/var/lib/ayraai/models/opus-mt-int16/hi-en";
 
+const MARIAN_REQUIRED_FILES: [&str; 4] = [
+    "model.bin", "shared_vocabulary.json", "source.spm", "target.spm",
+];
+fn translation_model_files_present(path: &std::path::Path) -> bool {
+    MARIAN_REQUIRED_FILES.iter().all(|file| {
+        std::fs::metadata(path.join(*file))
+            .map(|metadata| metadata.is_file() && metadata.len() > 0)
+            .unwrap_or(false)
+    })
+}
 type MarianTranslator = Translator<Tokenizer>;
 static EN_HI_TRANSLATOR: OnceLock<Mutex<Option<MarianTranslator>>> = OnceLock::new();
 static HI_EN_TRANSLATOR: OnceLock<Mutex<Option<MarianTranslator>>> = OnceLock::new();
 
 pub(crate) fn translation_engine_status() -> &'static str {
-    let model_files_present = |path: &str| {
-        ["model.bin", "shared_vocabulary.json", "source.spm", "target.spm"]
-            .iter()
-            .all(|file| std::path::Path::new(path).join(file).is_file())
-    };
-    if model_files_present(EN_HI_MODEL_PATH) && model_files_present(HI_EN_MODEL_PATH) {
+    if translation_model_files_present(std::path::Path::new(EN_HI_MODEL_PATH))
+        && translation_model_files_present(std::path::Path::new(HI_EN_MODEL_PATH)) {
         TRANSLATION_ENGINE
     } else {
         "unavailable (local Marian INT16 model files missing)"
@@ -821,6 +827,18 @@ mod tests {
         assert!(status.llm_runtime.starts_with("connected (Ollama):") || status.llm_runtime.starts_with("unavailable ("));
         assert_eq!(status.translation_engine, translation_engine_status());
         assert!(status.note.contains(TRANSLATION_LICENSE_NOTE));
+    }
+
+    #[test]
+    fn translation_model_readiness_requires_all_nonempty_loader_files() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!translation_model_files_present(root.path()));
+        for file in MARIAN_REQUIRED_FILES {
+            std::fs::write(root.path().join(file), b"model").unwrap();
+        }
+        assert!(translation_model_files_present(root.path()));
+        std::fs::write(root.path().join("model.bin"), b"").unwrap();
+        assert!(!translation_model_files_present(root.path()));
     }
 
 }

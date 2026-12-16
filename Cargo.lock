@@ -319,7 +319,6 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tower",
@@ -327,7 +326,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "transcribe-rs",
- "url",
  "uuid",
  "zip 9.9.0",
 ]

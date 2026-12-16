@@ -288,8 +288,7 @@ fn AyraActionIcon(kind: &'static str) -> impl IntoView {
 }
 
 #[component]
-fn SharedAyraPanel(csrf: RwSignal<String>, robot: bool, active_tool: RwSignal<String>, language: RwSignal<String>, status: RwSignal<String>) -> impl IntoView {
-    let _ = robot;
+fn SharedAyraPanel(csrf: RwSignal<String>, active_tool: RwSignal<String>, language: RwSignal<String>, status: RwSignal<String>) -> impl IntoView {
     let active=active_tool;
     let keys=RwSignal::new(Vec::<AyraKeyEntry>::new());
     let memories=RwSignal::new(Vec::<AyraMemoryEntry>::new());
@@ -415,7 +414,7 @@ fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{
                     _=>view!{<Placeholder path=path.clone()/>}.into_any()
                 }}</main>
             </section>
-            <SharedAyraPanel csrf={csrf} robot={path=="/ceo"} active_tool={active_panel_tool} language={language} status={panel_status}/>
+            <SharedAyraPanel csrf={csrf} active_tool={active_panel_tool} language={language} status={panel_status}/>
         </div>
     }.into_any()
 }

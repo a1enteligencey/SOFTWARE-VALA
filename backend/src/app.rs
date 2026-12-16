@@ -30,12 +30,26 @@ async fn setup_status(State(state): State<AppState>) -> Result<Json<SetupStatus>
 
 async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<OverviewResponse>, (StatusCode, Json<ApiError>)> {
     auth::require_admin(&state, &headers).await?;
+    let backend_probe = health(State(state.clone())).await.into_response();
+    let backend_healthy = backend_probe.status().is_success();
+    let database_healthy = backend_probe.status().is_success();
+    let system_health = if backend_healthy && database_healthy { "healthy" } else { "degraded" };
+    let database_health = if database_healthy { "healthy" } else { "unavailable" };
+    let domain = headers.get("host")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "request Host header unavailable"))?
+        .to_owned();
+    let https = headers.get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(",").next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"));
     let super_admin_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM super_admins").fetch_one(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    let pending_approvals = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM boss_approvals WHERE status='pending'").fetch_one(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let pending_approvals = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM boss_approvals WHERE status=?").bind("pending").fetch_one(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     let audit_log_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM audit_logs").fetch_one(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    Ok(Json(OverviewResponse { system_health: "healthy".to_owned(), database_health: "healthy".to_owned(), domain: "ayraai.tech".to_owned(), https: true, super_admin_count, pending_approvals, audit_log_count }))
+    Ok(Json(OverviewResponse { system_health: system_health.to_owned(), database_health: database_health.to_owned(), domain, https, super_admin_count, pending_approvals, audit_log_count }))
 }
-
 async fn audit_logs(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<AuditLogEntry>>, (StatusCode, Json<ApiError>)> {
     auth::require_admin(&state, &headers).await?;
     let rows = sqlx::query("SELECT id,action,actor_email,result,created_at FROM audit_logs ORDER BY created_at DESC LIMIT 100").fetch_all(&state.db).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
@@ -210,4 +224,60 @@ pub fn router(state: AppState) -> Router {
         .route("/api/super-admin/tenants",get(tenants).post(create_tenant)).route("/api/super-admin/users",get(users).post(create_user))
         .route("/api/ceo",get(not_implemented)).route("/api/development",get(not_implemented)).route("/api/factory",get(not_implemented)).route("/api/marketplace",get(not_implemented)).route("/api/leads",get(not_implemented)).route("/api/support",get(not_implemented))
         .with_state(state.clone()).merge(crate::development::router(state.clone())).merge(crate::ayra::router(state.clone())).merge(crate::panel::router(state)).layer(TraceLayer::new_for_http())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::{to_bytes, Body}, http::{Method, Request}};
+    use std::{collections::HashMap, sync::Arc};
+    use tempfile::TempDir;
+    use tokio::sync::Mutex;
+    use tower::ServiceExt;
+
+    async fn test_state(root: &TempDir) -> AppState {
+        let db_path = root.path().join("test.db");
+        let db = crate::db::connect(db_path.to_str().unwrap()).await.unwrap();
+        crate::db::migrate(&db).await.unwrap();
+        AppState { db, bootstrap_token: None, login_attempts: Arc::new(Mutex::new(HashMap::new())) }
+    }
+
+    async fn seed_admin(state: &AppState) -> String {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO super_admins(id,email,password_hash,role,created_at) VALUES (?, ?, ?, ?, ?)")
+            .bind(&id).bind("owner@example.test").bind("test").bind("super_admin").bind(now())
+            .execute(&state.db).await.unwrap();
+        let session = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO sessions(id,admin_id,actor_kind,expires_at,created_at) VALUES (?, ?, ?, ?, ?)")
+            .bind(&session).bind(&id).bind("super_admin").bind("2099-01-01T00:00:00Z").bind(now())
+            .execute(&state.db).await.unwrap();
+        session
+    }
+
+    #[tokio::test]
+    async fn overview_uses_db_probe_counts_and_request_host() {
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(&root).await;
+        let session = seed_admin(&state).await;
+        sqlx::query("INSERT INTO boss_approvals(id,title,status,created_at) VALUES (?, ?, ?, ?)")
+            .bind(Uuid::new_v4().to_string()).bind("Approval").bind("pending").bind(now())
+            .execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(Uuid::new_v4().to_string()).bind("test.action").bind("owner@example.test").bind("success").bind("test").bind(now())
+            .execute(&state.db).await.unwrap();
+        let request = Request::builder().method(Method::GET).uri("/api/super-admin/overview")
+            .header("host", "admin.example.test").header("x-forwarded-proto", "https")
+            .header("cookie", format!("ayra_session={session}"))
+            .body(Body::empty()).unwrap();
+        let response = router(state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+        assert_eq!(body["system_health"], "healthy");
+        assert_eq!(body["database_health"], "healthy");
+        assert_eq!(body["domain"], "admin.example.test");
+        assert_eq!(body["https"], true);
+        assert_eq!(body["super_admin_count"], 1);
+        assert_eq!(body["pending_approvals"], 1);
+        assert_eq!(body["audit_log_count"], 1);
+    }
 }

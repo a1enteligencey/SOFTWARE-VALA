@@ -19,11 +19,11 @@ fn encrypt_password(password:&str)->String{let cipher=vault_cipher();let mut non
 fn decrypt_password(encoded:&str)->Option<String>{let (nonce,ciphertext)=encoded.split_once(':')?;let cipher=vault_cipher();let nonce_bytes=STANDARD.decode(nonce).ok()?;let nonce=Nonce::from_slice(&nonce_bytes);let bytes=cipher.decrypt(nonce,STANDARD.decode(ciphertext).ok()?.as_ref()).ok()?;String::from_utf8(bytes).ok()}
 
 #[derive(Debug,FromRow)]
-struct KeyRecord{id:String,label:String,key_type:String,url:Option<String>,username:Option<String>,password_enc:String,created_at:String}
+struct KeyRecord{id:String,label:String,key_type:String,url:Option<String>,username:Option<String>,created_at:String}
 #[derive(Debug,FromRow)]
 struct MemoryRecord{id:String,project_id:Option<String>,content:String,category:Option<String>,created_at:String}
 
-async fn list_keys(State(state):State<AppState>,headers:HeaderMap)->Result<Json<Vec<AyraKeyEntry>>,(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;let rows=sqlx::query_as::<_,KeyRecord>("SELECT id,label,key_type,url,username,password_enc,created_at FROM ayra_keys WHERE owner_email=? ORDER BY created_at DESC").bind(&actor.email).fetch_all(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;Ok(Json(rows.into_iter().map(|r|AyraKeyEntry{id:r.id,label:r.label,key_type:r.key_type,url:r.url,username:r.username,has_password:true,password_masked:"••••••".to_owned(),created_at:r.created_at}).collect()))}
+async fn list_keys(State(state):State<AppState>,headers:HeaderMap)->Result<Json<Vec<AyraKeyEntry>>,(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;let rows=sqlx::query_as::<_,KeyRecord>("SELECT id,label,key_type,url,username,created_at FROM ayra_keys WHERE owner_email=? ORDER BY created_at DESC").bind(&actor.email).fetch_all(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;Ok(Json(rows.into_iter().map(|r|AyraKeyEntry{id:r.id,label:r.label,key_type:r.key_type,url:r.url,username:r.username,has_password:true,password_masked:"••••••".to_owned(),created_at:r.created_at}).collect()))}
 async fn create_key(State(state):State<AppState>,headers:HeaderMap,Json(req):Json<CreateAyraKeyRequest>)->Result<(StatusCode,Json<AyraKeyEntry>),(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}let label=req.label.trim();let password=req.password.trim();if label.is_empty()||password.is_empty()||label.len()>200||password.len()>4096||!matches!(req.key_type.as_str(),"social"|"ai_api"|"asset"|"other"){return Err(api_error(StatusCode::BAD_REQUEST,"valid label, password and key type required"));}if let Some(project)=&req.project_id{let exists:bool=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM projects WHERE id=? AND owner_email=?").bind(project).bind(&actor.email).fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?>0;if !exists{return Err(api_error(StatusCode::NOT_FOUND,"project not found"));}}let id=Uuid::new_v4().to_string();let timestamp=now();sqlx::query("INSERT INTO ayra_keys(id,owner_email,project_id,label,key_type,url,username,password_enc,created_at) VALUES(?,?,?,?,?,?,?,?,?)").bind(&id).bind(&actor.email).bind(req.project_id.as_deref()).bind(label).bind(&req.key_type).bind(req.url.as_deref()).bind(req.username.as_deref()).bind(encrypt_password(password)).bind(&timestamp).execute(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("key.created").bind(&actor.email).bind("success").bind(format!("key={id} type={}",req.key_type)).bind(now()).execute(&state.db).await;Ok((StatusCode::CREATED,Json(AyraKeyEntry{id,label:label.to_owned(),key_type:req.key_type,url:req.url,username:req.username,has_password:true,password_masked:"••••••".to_owned(),created_at:timestamp})))}
 async fn delete_key(State(state):State<AppState>,headers:HeaderMap,Path(id):Path<String>)->Result<(StatusCode,Json<serde_json::Value>),(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}let result=sqlx::query("DELETE FROM ayra_keys WHERE id=? AND owner_email=?").bind(&id).bind(&actor.email).execute(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;if result.rows_affected()==0{return Err(api_error(StatusCode::NOT_FOUND,"key not found"));}let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("key.deleted").bind(&actor.email).bind("success").bind(format!("key={id}")).bind(now()).execute(&state.db).await;Ok((StatusCode::OK,Json(serde_json::json!({"status":"deleted","id":id}))))}
 async fn reveal_key(State(state):State<AppState>,headers:HeaderMap,Path(id):Path<String>)->Result<Json<AyraKeyReveal>,(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}let row:Option<(String,)>=sqlx::query_as("SELECT password_enc FROM ayra_keys WHERE id=? AND owner_email=?").bind(&id).bind(&actor.email).fetch_optional(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;let (encoded,)=row.ok_or_else(||api_error(StatusCode::NOT_FOUND,"key not found"))?;let password=decrypt_password(&encoded).ok_or_else(||api_error(StatusCode::INTERNAL_SERVER_ERROR,"key decrypt failed"))?;let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("key.revealed").bind(&actor.email).bind("success").bind(format!("key={id}")).bind(now()).execute(&state.db).await;Ok(Json(AyraKeyReveal{id,password}))}
@@ -37,6 +37,24 @@ async fn delete_memory(State(state):State<AppState>,headers:HeaderMap,Path(id):P
 async fn batch_tasks(State(state):State<AppState>,headers:HeaderMap,Path(project_id):Path<String>,Json(req):Json<BatchDevelopmentTaskRequest>)->Result<(StatusCode,Json<Vec<DevelopmentTaskEntry>>),(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}let exists:bool=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM projects WHERE id=? AND owner_email=?").bind(&project_id).bind(&actor.email).fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?>0;if !exists{return Err(api_error(StatusCode::NOT_FOUND,"project not found"));}if req.tasks.is_empty()||req.tasks.len()>500{return Err(api_error(StatusCode::BAD_REQUEST,"batch must contain 1-500 tasks"));}let mut rows=Vec::new();for item in req.tasks{let title=item.title.trim();if title.is_empty()||title.len()>500{return Err(api_error(StatusCode::BAD_REQUEST,"task title must be 1-500 characters"));}let id=Uuid::new_v4().to_string();let timestamp=now();let description=item.description.as_deref().map(str::trim).filter(|v|!v.is_empty()).map(|v|v.chars().take(4000).collect::<String>());sqlx::query("INSERT INTO tasks(id,project_id,title,description,status,note,scheduled_for,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)").bind(&id).bind(&project_id).bind(title).bind(description.as_deref()).bind("queued").bind("agent runtime not connected (Ollama unavailable)").bind(item.scheduled_for.as_deref()).bind(&actor.email).bind(&timestamp).bind(&timestamp).execute(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("task.batch_queued").bind(&actor.email).bind("success").bind(format!("project={project_id} task={id} title={title}")).bind(now()).execute(&state.db).await;rows.push(DevelopmentTaskEntry{id,project_id:project_id.clone(),title:title.to_owned(),description,status:"queued".to_owned(),note:Some("agent runtime not connected (Ollama unavailable)".to_owned()),scheduled_for:item.scheduled_for,created_at:timestamp.clone(),updated_at:timestamp});}let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("task.batch_queued").bind(&actor.email).bind("success").bind(format!("project={project_id} count={}",rows.len())).bind(now()).execute(&state.db).await;Ok((StatusCode::CREATED,Json(rows)))}
 
 
+const WHISPER_TINY_MODEL: &str = "/var/lib/ayraai/models/whisper/ggml-tiny.bin";
+const KOKORO_MODEL_DIR: &str = "/var/lib/ayraai/models/kokoro";
+const KOKORO_REQUIRED_FILES: [&str; 3] = ["config.json", "kokoro-v1_0.pth", "voices/af_heart.pt"];
+const STT_ENGINE: &str = "local_transcribe-rs_whisper-tiny";
+const TTS_ENGINE: &str = "local_any-tts_kokoro-82m";
+fn kokoro_model_paths() -> Vec<std::path::PathBuf> {
+    KOKORO_REQUIRED_FILES.iter().map(|file| std::path::Path::new(KOKORO_MODEL_DIR).join(*file)).collect()
+}
+fn model_readiness(paths: &[std::path::PathBuf]) -> String {
+    for path in paths {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
+            Ok(_) => return format!("unavailable (model file is not a non-empty file: {})", path.display()),
+            Err(error) => return format!("unavailable (cannot read model file {}: {error})", path.display()),
+        }
+    }
+    "ready".to_owned()
+}
 async fn voice_stt(
     State(state): State<AppState>, headers: HeaderMap, body: Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
@@ -48,7 +66,7 @@ async fn voice_stt(
         return Err(api_error(StatusCode::PAYLOAD_TOO_LARGE, "audio exceeds 25 MB"));
     }
 
-    let model_path = "/var/lib/ayraai/models/whisper/ggml-tiny.bin";
+    let model_path = WHISPER_TINY_MODEL;
     if !std::path::Path::new(model_path).exists() {
         return Err(api_error(StatusCode::NOT_IMPLEMENTED, "local STT model not installed"));
     }
@@ -140,7 +158,7 @@ async fn voice_tts(
     static KOKORO: OnceLock<Box<dyn any_tts::TtsModel>> = OnceLock::new();
     let model = KOKORO.get_or_init(|| {
         let config = any_tts::TtsConfig::new(any_tts::ModelType::Kokoro)
-            .with_model_path("/var/lib/ayraai/models/kokoro")
+            .with_model_path(KOKORO_MODEL_DIR)
             .with_device(any_tts::DeviceSelection::Cpu)
             .with_dtype(any_tts::DType::F32);
         any_tts::load_model(config).expect("validated Kokoro-82M model load")
@@ -170,18 +188,22 @@ async fn voice_status(
     State(state): State<AppState>, headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
     auth::require_admin(&state, &headers).await?;
-    let stt_ready = std::path::Path::new("/var/lib/ayraai/models/whisper/ggml-tiny.bin").exists();
-    let tts_ready = std::path::Path::new("/var/lib/ayraai/models/kokoro-proof.wav").exists();
-    let stt = if stt_ready { "local_transcribe-rs_whisper-tiny" } else { "unavailable (model engine not installed)" };
-    let tts = if tts_ready { "local_any-tts_kokoro-82m" } else { "unavailable (model engine not installed)" };
-
+    let stt_readiness = model_readiness(&[std::path::PathBuf::from(WHISPER_TINY_MODEL)]);
+    let tts_readiness = model_readiness(&kokoro_model_paths());
+    let stt = if stt_readiness == "ready" { STT_ENGINE } else { stt_readiness.as_str() };
+    let tts = if tts_readiness == "ready" { TTS_ENGINE } else { tts_readiness.as_str() };
     let llm = crate::ayra::llm_runtime_status().await;
-
+    let note = format!(
+        "Local Marian OPUS-MT INT16 translation ({}); Whisper tiny: {}; Kokoro-82M: {}",
+        crate::ayra::TRANSLATION_LICENSE_NOTE, stt_readiness, tts_readiness,
+    );
     Ok(Json(serde_json::json!({
         "stt": stt,
         "tts": tts,
         "backend_stt": stt,
         "backend_tts": tts,
+        "stt_readiness": stt_readiness,
+        "tts_readiness": tts_readiness,
         "translate": crate::ayra::translation_engine_status(),
         "translate_license": crate::ayra::TRANSLATION_LICENSE_NOTE,
         "llm_runtime": llm,
@@ -189,11 +211,12 @@ async fn voice_status(
         "voice_speak": "browser_speech_synthesis",
         "fallback_stt": "browser_web_speech",
         "fallback_tts": "browser_speech_synthesis",
-        "note": "Local Marian OPUS-MT INT16 translation (Apache-2.0); local Whisper tiny STT and Kokoro-82M TTS are real CPU engines"
+        "note": note
     })))
 }
 
 fn kaggle_status_payload(env_username: bool, env_key: bool, vault_entry: bool) -> serde_json::Value {
+    let configured = (env_username && env_key) || vault_entry;
     let (status, credential_source) = if env_username && env_key && vault_entry {
         ("credentials configured; connectivity not checked", "environment_and_encrypted_key_vault")
     } else if env_username && env_key {
@@ -205,6 +228,7 @@ fn kaggle_status_payload(env_username: bool, env_key: bool, vault_entry: bool) -
     };
     serde_json::json!({
         "integration": "kaggle",
+        "configured": configured,
         "status": status,
         "credential_source": credential_source,
         "connectivity": "not_checked",
@@ -226,8 +250,6 @@ async fn kaggle_status(
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Kaggle configuration status unavailable"))?;
     Ok(Json(kaggle_status_payload(env_username, env_key, vault_count > 0)))
 }
-
-async fn voice_unsupported()->(StatusCode,Json<ApiError>) {(StatusCode::NOT_IMPLEMENTED,Json(ApiError{error:"Local STT/TTS model not installed".to_owned()}))}
 
 pub fn router(state:AppState)->Router{
  Router::new()
@@ -282,6 +304,8 @@ mod tests {
         let status: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
         assert_eq!(status["translate"].as_str(), Some(crate::ayra::translation_engine_status()));
         assert_eq!(status["translate_license"].as_str(), Some(crate::ayra::TRANSLATION_LICENSE_NOTE));
+        assert_eq!(status["stt_readiness"], model_readiness(&[std::path::PathBuf::from(WHISPER_TINY_MODEL)]));
+        assert_eq!(status["tts_readiness"], model_readiness(&kokoro_model_paths()));
         assert_eq!(status["stt"], status["backend_stt"]);
         assert_eq!(status["tts"], status["backend_tts"]);
         assert_eq!(status["fallback_stt"], "browser_web_speech");
@@ -290,13 +314,29 @@ mod tests {
     }
 
     #[test]
+    fn model_readiness_requires_all_nonempty_files() {
+        let root = tempfile::tempdir().unwrap();
+        let files = vec![root.path().join("model.bin"), root.path().join("voice.pt")];
+        assert!(model_readiness(&files).starts_with("unavailable ("));
+        std::fs::write(&files[0], b"model").unwrap();
+        std::fs::write(&files[1], b"voice").unwrap();
+        assert_eq!(model_readiness(&files), "ready");
+        std::fs::write(&files[1], b"").unwrap();
+        assert!(model_readiness(&files).contains("non-empty file"));
+    }
+
+    #[test]
     fn kaggle_status_is_honest_without_credentials() {
         let status = kaggle_status_payload(false, false, false);
         assert_eq!(status["status"], "not configured");
+        assert_eq!(status["configured"], false);
         assert_eq!(status["credential_source"], "none");
         assert_eq!(status["connectivity"], "not_checked");
         assert_eq!(status["read_only"], true);
         assert_eq!(status["credentials_returned"], false);
+        assert_eq!(kaggle_status_payload(true, true, false)["configured"], true);        assert_eq!(kaggle_status_payload(true, true, false)["connectivity"], "not_checked");
+        assert_eq!(kaggle_status_payload(false, false, true)["configured"], true);
+        assert_eq!(kaggle_status_payload(true, false, false)["configured"], false);
     }
 
 }
