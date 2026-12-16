@@ -13,7 +13,7 @@ use uuid::Uuid;
 const HINDI: &str = "hi";
 const ENGLISH: &str = "en";
 const HINGLISH: &str = "hinglish";
-pub(crate) const TRANSLATION_ENGINE: &str = "offline_opus_mt_marian_int16_dnnl";
+pub(crate) const TRANSLATION_ENGINE: &str = "offline_opus_mt_marian_dnnl";
 pub(crate) const TRANSLATION_LICENSE_NOTE: &str = "Apache-2.0 (commercial-safe)";
 const EN_HI_MODEL_PATH: &str = "/var/lib/ayraai/models/opus-mt-int16/en-hi";
 const HI_EN_MODEL_PATH: &str = "/var/lib/ayraai/models/opus-mt-int16/hi-en";
@@ -422,9 +422,9 @@ pub async fn translate(
     let note = if translated.used_phrase_map {
         "Offline verified exact-phrase translation; Apache-2.0 (commercial-safe), no cloud dependency"
     } else if translated.had_unknown_tokens {
-        "Offline Marian OPUS-MT INT16 with oneDNN; Apache-2.0 (commercial-safe); unknown model tokens were removed from displayed text"
+        "Offline Marian OPUS-MT with oneDNN; CTranslate2 selects a supported runtime compute type; Apache-2.0 (commercial-safe); unknown model tokens were removed from displayed text"
     } else {
-        "Offline Marian OPUS-MT INT16 with oneDNN; Apache-2.0 (commercial-safe); no cloud dependency"
+        "Offline Marian OPUS-MT with oneDNN; CTranslate2 selects a supported runtime compute type; Apache-2.0 (commercial-safe); no cloud dependency"
     };
     Ok(Json(TranslationResponse { detected_lang: detected, translated_text: translated.text, engine: TRANSLATION_ENGINE.to_owned(), note: note.to_owned() }))
 }

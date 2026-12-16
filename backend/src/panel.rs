@@ -194,7 +194,7 @@ async fn voice_status(
     let tts = if tts_readiness == "ready" { TTS_ENGINE } else { tts_readiness.as_str() };
     let llm = crate::ayra::llm_runtime_status().await;
     let note = format!(
-        "Local Marian OPUS-MT INT16 translation ({}); Whisper tiny: {}; Kokoro-82M: {}",
+        "Local Marian OPUS-MT translation with oneDNN (CTranslate2 selects runtime compute type; {}); Whisper tiny: {}; Kokoro-82M: {}",
         crate::ayra::TRANSLATION_LICENSE_NOTE, stt_readiness, tts_readiness,
     );
     Ok(Json(serde_json::json!({
