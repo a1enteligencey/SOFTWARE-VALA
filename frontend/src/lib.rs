@@ -1711,6 +1711,16 @@ fn local_tts_language(text: &str, reply_lang: &str) -> &'static str {
     }
 }
 
+fn task_status_class(status: &str) -> &'static str {
+    match status {
+        "queued" => "queued",
+        "running" => "running",
+        "completed" => "completed",
+        "failed" => "failed",
+        _ => "unknown",
+    }
+}
+
 #[component]
 fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
     let browser_open=RwSignal::new(false); let explorer_open=RwSignal::new(false); let project_create_open=RwSignal::new(false); let pending_approvals=RwSignal::new(None::<i64>);
