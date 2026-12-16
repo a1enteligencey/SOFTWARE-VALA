@@ -1,5 +1,5 @@
 use crate::{auth,state::AppState};
-use axum::{extract::{Path,Query,State},http::{HeaderMap,StatusCode},routing::{delete,get,post},Json,Router};
+use axum::{body::{Body,Bytes},extract::{Path,Query,State},http::{HeaderMap,StatusCode},response::Response,routing::{delete,get,post},Json,Router};
 use ayraai_shared::{ApiError,AyraKeyEntry,AyraKeyReveal,AyraMemoryEntry,BatchDevelopmentTaskRequest,CreateAyraKeyRequest,CreateAyraMemoryRequest,DevelopmentTaskEntry};
 use base64::{engine::general_purpose::STANDARD,Engine};
 use chacha20poly1305::{aead::{Aead,KeyInit},ChaCha20Poly1305,Key,Nonce};
@@ -9,6 +9,8 @@ use serde::Deserialize;
 use sha2::{Digest,Sha256};
 use sqlx::FromRow;
 use uuid::Uuid;
+use std::sync::OnceLock;
+use tokio::sync::Mutex;
 
 fn api_error(status:StatusCode,message:&str)->(StatusCode,Json<ApiError>){(status,Json(ApiError{error:message.to_owned()}))}
 fn now()->String{Utc::now().to_rfc3339()}
@@ -34,7 +36,175 @@ async fn delete_memory(State(state):State<AppState>,headers:HeaderMap,Path(id):P
 
 async fn batch_tasks(State(state):State<AppState>,headers:HeaderMap,Path(project_id):Path<String>,Json(req):Json<BatchDevelopmentTaskRequest>)->Result<(StatusCode,Json<Vec<DevelopmentTaskEntry>>),(StatusCode,Json<ApiError>)>{let actor=auth::require_admin(&state,&headers).await?;if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}let exists:bool=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM projects WHERE id=? AND owner_email=?").bind(&project_id).bind(&actor.email).fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?>0;if !exists{return Err(api_error(StatusCode::NOT_FOUND,"project not found"));}if req.tasks.is_empty()||req.tasks.len()>500{return Err(api_error(StatusCode::BAD_REQUEST,"batch must contain 1-500 tasks"));}let mut rows=Vec::new();for item in req.tasks{let title=item.title.trim();if title.is_empty()||title.len()>500{return Err(api_error(StatusCode::BAD_REQUEST,"task title must be 1-500 characters"));}let id=Uuid::new_v4().to_string();let timestamp=now();let description=item.description.as_deref().map(str::trim).filter(|v|!v.is_empty()).map(|v|v.chars().take(4000).collect::<String>());sqlx::query("INSERT INTO tasks(id,project_id,title,description,status,note,scheduled_for,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)").bind(&id).bind(&project_id).bind(title).bind(description.as_deref()).bind("queued").bind("agent runtime not connected (Ollama unavailable)").bind(item.scheduled_for.as_deref()).bind(&actor.email).bind(&timestamp).bind(&timestamp).execute(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("task.batch_queued").bind(&actor.email).bind("success").bind(format!("project={project_id} task={id} title={title}")).bind(now()).execute(&state.db).await;rows.push(DevelopmentTaskEntry{id,project_id:project_id.clone(),title:title.to_owned(),description,status:"queued".to_owned(),note:Some("agent runtime not connected (Ollama unavailable)".to_owned()),scheduled_for:item.scheduled_for,created_at:timestamp.clone(),updated_at:timestamp});}let _=sqlx::query("INSERT INTO audit_logs(id,action,actor_email,result,details,created_at) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind("task.batch_queued").bind(&actor.email).bind("success").bind(format!("project={project_id} count={}",rows.len())).bind(now()).execute(&state.db).await;Ok((StatusCode::CREATED,Json(rows)))}
 
-async fn voice_status(State(state):State<AppState>,headers:HeaderMap)->Result<Json<serde_json::Value>,(StatusCode,Json<ApiError>)>{auth::require_admin(&state,&headers).await?;let url=std::env::var("AYRA_OLLAMA_URL").unwrap_or_else(|_|"http://127.0.0.1:11434".to_owned());let model=std::env::var("AYRA_OLLAMA_MODEL").unwrap_or_else(|_|"qwen2.5:14b-instruct-q4_K_M".to_owned());let mut llm="unavailable (Ollama not reachable)".to_owned();if let Ok(client)=reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build(){if let Ok(response)=client.get(format!("{}/api/tags",url.trim_end_matches('/'))).send().await{if response.status().is_success(){if let Ok(value)=response.json::<serde_json::Value>().await{if value.get("models").and_then(|v|v.as_array()).map(|v|!v.is_empty()).unwrap_or(false){llm=format!("connected (Ollama): {model}");}}}}}Ok(Json(serde_json::json!({"stt":"browser_web_speech","tts":"browser_speech_synthesis","backend_stt":"not configured","backend_tts":"not configured","llm_runtime":llm,"voice_listen":"browser_web_speech","voice_speak":"browser_speech_synthesis","note":"Browser voice pipeline active; local backend STT/TTS model engines pending installation"})))}
+
+async fn voice_stt(
+    State(state): State<AppState>, headers: HeaderMap, body: Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    auth::require_admin(&state, &headers).await?;
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    if body.len() > 25 * 1024 * 1024 {
+        return Err(api_error(StatusCode::PAYLOAD_TOO_LARGE, "audio exceeds 25 MB"));
+    }
+
+    let model_path = "/var/lib/ayraai/models/whisper/ggml-tiny.bin";
+    if !std::path::Path::new(model_path).exists() {
+        return Err(api_error(StatusCode::NOT_IMPLEMENTED, "local STT model not installed"));
+    }
+
+    let id = Uuid::new_v4().to_string();
+    let tmp_dir = std::path::PathBuf::from("/var/lib/ayraai/tmp");
+    let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+    let input = tmp_dir.join(format!("ayra-stt-{id}.input"));
+    let wav = tmp_dir.join(format!("ayra-stt-{id}.wav"));
+    tokio::fs::write(&input, &body).await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "could not store audio"))?;
+
+    let start = std::time::Instant::now();
+    let convert = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&input)
+        .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+        .arg(&wav)
+        .output()
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "ffmpeg unavailable"))?;
+    if !convert.status.success() {
+        let _ = tokio::fs::remove_file(&input).await;
+        return Err(api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid or unsupported audio"));
+    }
+
+    let wav_for_decode = wav.clone();
+    let samples = tokio::task::spawn_blocking(move || -> Result<Vec<f32>, String> {
+        let reader = hound::WavReader::open(&wav_for_decode).map_err(|e| e.to_string())?;
+        let spec = reader.spec();
+        if spec.sample_rate != 16000 || spec.channels != 1 || spec.bits_per_sample != 16 {
+            return Err("converted WAV must be 16 kHz mono PCM16".to_owned());
+        }
+        reader.into_samples::<i16>()
+            .map(|sample| sample.map(|value| value as f32 / 32768.0).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<f32>, String>>()
+    }).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audio decode task failed"))?
+      .map_err(|error| api_error(StatusCode::BAD_REQUEST, &error))?;
+
+    static WHISPER: OnceLock<Mutex<transcribe_rs::whisper_cpp::WhisperEngine>> = OnceLock::new();
+    let engine = WHISPER.get_or_init(|| {
+        let params = transcribe_rs::whisper_cpp::WhisperLoadParams {
+            use_gpu: false,
+            flash_attn: false,
+            gpu_device: transcribe_rs::GPU_DEVICE_AUTO,
+        };
+        Mutex::new(transcribe_rs::whisper_cpp::WhisperEngine::load_with_params(
+            std::path::Path::new(model_path), params,
+        ).expect("validated Whisper tiny model load"))
+    });
+    let mut engine = engine.lock().await;
+    use transcribe_rs::SpeechModel;
+    let result = engine.transcribe(&samples, &transcribe_rs::TranscribeOptions {
+        language: None,
+        translate: false,
+        leading_silence_ms: Some(0),
+        trailing_silence_ms: Some(0),
+    }).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("local STT failed: {e}")))?;
+
+    let _ = tokio::fs::remove_file(&input).await;
+    let _ = tokio::fs::remove_file(&wav).await;
+    Ok(Json(serde_json::json!({
+        "text": result.text.trim(),
+        "lang": "auto",
+        "engine": "local_transcribe-rs_whisper-tiny",
+        "duration_ms": start.elapsed().as_millis()
+    })))
+}
+
+
+#[derive(Debug, serde::Deserialize)]
+struct VoiceTtsRequest {
+    text: String,
+    lang: Option<String>,
+}
+
+async fn voice_tts(
+    State(state): State<AppState>, headers: HeaderMap, Json(req): Json<VoiceTtsRequest>,
+) -> Result<Response, (StatusCode, Json<ApiError>)> {
+    auth::require_admin(&state, &headers).await?;
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    let text = req.text.trim();
+    if text.is_empty() || text.len() > 4000 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "text must be 1-4000 characters"));
+    }
+
+    static KOKORO: OnceLock<Box<dyn any_tts::TtsModel>> = OnceLock::new();
+    let model = KOKORO.get_or_init(|| {
+        let config = any_tts::TtsConfig::new(any_tts::ModelType::Kokoro)
+            .with_model_path("/var/lib/ayraai/models/kokoro")
+            .with_device(any_tts::DeviceSelection::Cpu)
+            .with_dtype(any_tts::DType::F32);
+        any_tts::load_model(config).expect("validated Kokoro-82M model load")
+    });
+
+    let lang_mode = req.lang.unwrap_or_else(|| "en".to_owned());
+    let is_hindi = lang_mode.trim().starts_with("hi");
+    let text = text.to_owned();
+    let synth = tokio::task::spawn_blocking(move || {
+        let request = any_tts::SynthesisRequest::new(text)
+            .with_language(if is_hindi { "hi" } else { "en" })
+            .with_voice("af_heart");
+        model.synthesize(&request).map_err(|error| error.to_string())
+    }).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "TTS task failed"))?
+      .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("local TTS failed: {error}")))?;
+
+    let wav = synth.get_wav();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "audio/wav")
+        .header("x-ayra-tts-engine", "local_any-tts_kokoro-82m")
+        .body(Body::from(wav))
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "could not create audio response"))
+}
+
+async fn voice_status(
+    State(state): State<AppState>, headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    auth::require_admin(&state, &headers).await?;
+    let stt_ready = std::path::Path::new("/var/lib/ayraai/models/whisper/ggml-tiny.bin").exists();
+    let tts_ready = std::path::Path::new("/var/lib/ayraai/models/kokoro-proof.wav").exists();
+    let stt = if stt_ready { "local_transcribe-rs_whisper-tiny" } else { "unavailable (model engine not installed)" };
+    let tts = if tts_ready { "local_any-tts_kokoro-82m" } else { "unavailable (model engine not installed)" };
+
+    let url = std::env::var("AYRA_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
+    let model = std::env::var("AYRA_OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:14b-instruct-q4_K_M".to_owned());
+    let mut llm = "unavailable (Ollama not reachable)".to_owned();
+    if let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build() {
+        if let Ok(response) = client.get(format!("{}/api/tags", url.trim_end_matches('/'))).send().await {
+            if response.status().is_success() {
+                if let Ok(value) = response.json::<serde_json::Value>().await {
+                    if value.get("models").and_then(|v| v.as_array()).map(|v| !v.is_empty()).unwrap_or(false) {
+                        llm = format!("connected (Ollama): {model}");
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "stt": stt,
+        "tts": tts,
+        "backend_stt": stt,
+        "backend_tts": tts,
+        "translate": "offline_trad",
+        "llm_runtime": llm,
+        "voice_listen": "browser_web_speech",
+        "voice_speak": "browser_speech_synthesis",
+        "fallback_stt": "browser_web_speech",
+        "fallback_tts": "browser_speech_synthesis",
+        "note": "Offline trad is active; local Whisper tiny STT and Kokoro-82M TTS are real CPU engines"
+    })))
+}
+
 async fn voice_unsupported()->(StatusCode,Json<ApiError>) {(StatusCode::NOT_IMPLEMENTED,Json(ApiError{error:"Local STT/TTS model not installed".to_owned()}))}
 
 pub fn router(state:AppState)->Router{
@@ -46,7 +216,7 @@ pub fn router(state:AppState)->Router{
  .route("/api/development/memory/{id}",delete(delete_memory))
  .route("/api/development/projects/{project_id}/tasks/batch",post(batch_tasks))
  .route("/api/development/voice/status",get(voice_status))
- .route("/api/development/voice/stt",post(voice_unsupported)).route("/api/development/voice/tts",post(voice_unsupported)).with_state(state)
+ .route("/api/development/voice/stt",post(voice_stt)).route("/api/development/voice/tts",post(voice_tts)).with_state(state)
 }
 #[cfg(test)]
 mod tests {

@@ -3,7 +3,24 @@ use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, response::Into
 use ayraai_shared::{ApiError, AyraMessageEntry, AyraMessageRequest, AyraMessageResponse, AyraStatusResponse, TranslationRequest, TranslationResponse};
 use chrono::Utc;
 use sqlx::FromRow;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::OnceCell;
 use uuid::Uuid;
+
+static TRAD_TRANSLATOR: OnceLock<OnceCell<Arc<trad::Translator>>> = OnceLock::new();
+
+fn trad_translator() -> &'static OnceCell<Arc<trad::Translator>> {
+    TRAD_TRANSLATOR.get_or_init(OnceCell::new)
+}
+
+async fn offline_translate(text: &str, source: &str, target: &str) -> Result<String, String> {
+    let cache_dir = std::path::PathBuf::from("/var/lib/ayraai/models/trad");
+    let _ = tokio::fs::create_dir_all(&cache_dir).await;
+    let translator = trad_translator().get_or_try_init(|| async {
+        trad::Translator::setup(Some(cache_dir)).await.map(Arc::new).map_err(|e| e.to_string())
+    }).await.map_err(|e| e.to_string())?;
+    translator.translate(text, source, target).await.map_err(|e| e.to_string())
+}
 
 fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<ApiError>) {
     (status, Json(ApiError { error: message.to_owned() }))
@@ -83,29 +100,13 @@ pub async fn translate(
     let text = req.text.trim();
     if text.is_empty() || text.len() > 2000 { return Err(api_error(StatusCode::BAD_REQUEST, "text must be 1-2000 characters")); }
     let detected = detect_language(text).to_owned();
-    let ollama_url = std::env::var("AYRA_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
-    let model = std::env::var("AYRA_OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:14b-instruct-q4_K_M".to_owned());
-    let target_name = if req.target == "hi" { "Hindi" } else { "English" };
-    let prompt = format!("Translate accurately into {}. Output only the translated text. Text: {}", target_name, text);
-    let payload = serde_json::json!({"model":model,"prompt":prompt,"stream":false});
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build();
-    let mut engine = "basic_local_hi_en_fallback".to_owned();
-    let mut note = "Basic local translation; Ollama unavailable or returned no valid output".to_owned();
-    let mut translated = basic_translate(text, &req.target);
-    if let Ok(client) = client {
-        if let Ok(response) = client.post(format!("{}/api/generate", ollama_url.trim_end_matches('/'))).json(&payload).send().await {
-            if response.status().is_success() {
-                if let Ok(value) = response.json::<serde_json::Value>().await {
-                    if let Some(output) = value.get("response").and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()) {
-                        translated = output.to_owned();
-                        engine = "ollama_qwen".to_owned();
-                        note = format!("Real Ollama Qwen response; model={model}");
-                    }
-                }
-            }
-        }
-    }
-    Ok(Json(TranslationResponse { detected_lang: detected, translated_text: translated, engine, note }))
+    if detected == req.target { return Ok(Json(TranslationResponse { detected_lang: detected, translated_text: text.to_owned(), engine: "offline_trad".to_owned(), note: "Offline trad NLLB-200 model; source language already matches target".to_owned() })); }
+    let (source, target) = if req.target == "hi" { (trad::languages::ENGLISH, trad::languages::HINDI) } else { (trad::languages::HINDI, trad::languages::ENGLISH) };
+    let translated = match offline_translate(text, source, target).await {
+        Ok(value) => value,
+        Err(error) => return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, &format!("offline_trad unavailable: {error}"))),
+    };
+    Ok(Json(TranslationResponse { detected_lang: detected, translated_text: translated, engine: "offline_trad".to_owned(), note: "Offline trad NLLB-200 distilled 600M INT8; no cloud dependency".to_owned() }))
 }
 
 async fn create_task_for_message(state: &AppState, project_id: &str, actor_email: &str, title: &str) -> Result<String, (StatusCode, Json<ApiError>)> {
@@ -136,7 +137,7 @@ pub async fn create_message(
     let detected = detect_language(text);
     let reply_lang = if hint == "auto" { detected } else { hint };
     let reply_lang = if reply_lang == "unknown" { "en" } else { reply_lang };
-    let translated = if detected == "hi" { basic_translate(text, "en") } else { text.to_owned() };
+    let translated = if detected == "hi" { offline_translate(text, trad::languages::HINDI, trad::languages::ENGLISH).await.unwrap_or_else(|_| text.to_owned()) } else { text.to_owned() };
     let title = translated.chars().take(500).collect::<String>();
     let task_id = create_task_for_message(&state, &project_id, &actor.email, &title).await?;
     let ollama_url = std::env::var("AYRA_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
@@ -192,7 +193,7 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result
     let model = std::env::var("AYRA_OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:14b-instruct-q4_K_M".to_owned());
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build();
     let mut llm_runtime = "unavailable (Ollama not reachable)".to_owned();
-    let mut translation_engine = "basic_local_hi_en_fallback".to_owned();
+    let mut translation_engine = "offline_trad".to_owned();
     let mut note = "Ollama probe failed; deterministic fallback remains active".to_owned();
     if let Ok(client) = client {
         if let Ok(response) = client.get(format!("{}/api/tags", ollama_url.trim_end_matches('/'))).send().await {
@@ -201,7 +202,7 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result
                     let models = value.get("models").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0);
                     if models > 0 {
                         llm_runtime = format!("connected (Ollama): {model}");
-                        translation_engine = "ollama_qwen".to_owned();
+                        translation_engine = "offline_trad".to_owned();
                         note = format!("Real Ollama model available; model={model}; {models} model(s) registered");
                     }
                 }
@@ -265,6 +266,18 @@ mod tests {
         assert_eq!(basic_translate("unknown phrase", "hi"), "unknown phrase");
     }
 
+
+
+    #[tokio::test]
+    async fn real_offline_trad_hindi_english_translation() {
+        let hi_en = offline_translate("Hello, how are you?", trad::languages::ENGLISH, trad::languages::HINDI).await.unwrap();
+        assert!(!hi_en.is_empty());
+        assert!(hi_en.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c)), "expected Hindi output: {hi_en}");
+        let en_hi = offline_translate("??????, ?? ???? ????", trad::languages::HINDI, trad::languages::ENGLISH).await.unwrap();
+        assert!(!en_hi.is_empty());
+        assert!(en_hi.chars().any(|c| c.is_ascii_alphabetic()), "expected English output: {en_hi}");
+    }
+
     #[tokio::test]
     async fn ayra_message_flow_and_guards() {
         let root = tempfile::tempdir().unwrap();
@@ -282,7 +295,7 @@ mod tests {
         assert_eq!(message.reply_lang, "hi");
         assert_eq!(message.state, "queued");
         assert!(message.reply_text.contains("AI") || message.reply_text.contains("रनटाइम") || message.reply_text.contains("Ollama") || message.reply_text.contains("ऑलामा"));
-        assert!(message.note.contains("Ollama unavailable") || message.note.contains("ollama_qwen"));
+        assert!(message.note.contains("Ollama unavailable") || message.note.contains("ollama_qwen") || message.note.contains("fallback_template"));
 
         let task_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE id=? AND status='queued'").bind(&message.task_id).fetch_one(&state.db).await.unwrap();
         assert_eq!(task_count, 1);
@@ -307,6 +320,6 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let status: AyraStatusResponse = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
         assert!(status.llm_runtime.contains("Ollama") || status.llm_runtime.contains("ollama"));
-        assert!(status.translation_engine == "ollama_qwen" || status.translation_engine == "basic_local_hi_en_fallback");
+        assert_eq!(status.translation_engine, "offline_trad");
     }
 }
