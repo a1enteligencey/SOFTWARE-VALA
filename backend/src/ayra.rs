@@ -52,7 +52,7 @@ fn capitalize(value: &str) -> String {
 }
 
 fn detect_language(text: &str) -> &'static str {
-    if text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c)) { "hi" }
+    if text.chars().any(|c| (0x0900..=0x097F).contains(&(c as u32))) { "hi" }
     else if text.chars().any(|c| c.is_ascii_alphabetic()) { "en" }
     else { "unknown" }
 }
