@@ -447,3 +447,14 @@ input:focus,textarea:focus,select:focus { border-color:var(--cyan); box-shadow:0
 .ayra-panel-top { display:grid; grid-template-rows:48px minmax(0,1fr); gap:8px; }
 .ayra-panel-top .ayra-avatar-video { width:100%; height:calc(100% - 96px); max-height:220px; margin:0; }
 .ayra-inline-tool::before { content:""; display:block; width:42px; height:5px; margin:0 auto 12px; border-radius:99px; background:var(--border); }
+
+@media (max-width:899px) {
+  .module-app-shell .mobile-nav-toggle { top:12px; right:12px; left:auto; bottom:auto; z-index:53; }
+  .module-app-shell.sidebar-open .sidebar { display:flex !important; z-index:52; flex-direction:column; align-items:stretch; height:100vh; }
+  .module-app-shell.sidebar-open .sidebar nav { display:flex !important; }
+  .module-app-shell.sidebar-open .sidebar .brand div { display:flex; }
+  .module-app-shell.sidebar-open .sidebar .nav-item > span:nth-child(2), .module-app-shell.sidebar-open .sidebar .nav-item small { display:block; }
+  .module-app-shell.sidebar-open .sidebar .nav-item { grid-template-columns:28px minmax(0,1fr) auto; justify-items:initial; }
+  .development-workspace .development-mobile-nav-toggle { top:64px; right:12px; left:auto; bottom:auto; z-index:53; display:grid !important; visibility:visible !important; pointer-events:auto; }
+  .development-workspace.sidebar-open .development-sidebar { display:block !important; z-index:52; left:0; }
+}
