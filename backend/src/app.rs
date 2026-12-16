@@ -213,8 +213,8 @@ async fn ceo_registry_upsert(State(state): State<AppState>, headers: HeaderMap, 
 
 async fn tenants(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<TenantEntry>>,(StatusCode,Json<ApiError>)> {
     auth::require_admin(&state,&headers).await?;
-    let rows=sqlx::query("SELECT id,name,type,owner_email,status,created_at FROM tenants ORDER BY created_at DESC").fetch_all(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
-    Ok(Json(rows.into_iter().map(|r|TenantEntry{id:r.get("id"),name:r.get("name"),tenant_type:r.get("type"),owner_email:r.get("owner_email"),status:r.get("status"),created_at:r.get("created_at")}).collect()))
+    let rows=sqlx::query("SELECT id,name,type,owner_email,parent_id,status,created_at FROM tenants ORDER BY created_at DESC").fetch_all(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+    Ok(Json(rows.into_iter().map(|r|TenantEntry{id:r.get("id"),name:r.get("name"),tenant_type:r.get("type"),owner_email:r.get("owner_email"),parent_id:r.get("parent_id"),status:r.get("status"),created_at:r.get("created_at")}).collect()))
 }
 
 async fn create_tenant(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateTenantRequest>) -> Result<impl IntoResponse,(StatusCode,Json<ApiError>)> {
@@ -239,11 +239,50 @@ async fn create_user(State(state): State<AppState>, headers: HeaderMap, Json(req
     let actor=auth::require_admin(&state,&headers).await?;
     if !auth::validate_csrf(&headers){return Err(api_error(StatusCode::FORBIDDEN,"invalid CSRF token"));}
     if !req.email.contains('@') || req.password.len()<12 || !matches!(req.role.as_str(),"boss"|"reseller"|"franchise"|"client") {return Err(api_error(StatusCode::BAD_REQUEST,"valid email, 12+ character password and permitted role required"));}
-    if let Some(tenant_id)=&req.tenant_id { let exists:bool=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM tenants WHERE id=?").bind(tenant_id).fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?>0; if !exists{return Err(api_error(StatusCode::BAD_REQUEST,"tenant not found"));}}
+    let existing_super_admin: i64 = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM super_admins WHERE lower(email)=lower(?)")
+        .bind(req.email.trim())
+        .fetch_one(&state.db)
+        .await
+        .map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+    if existing_super_admin > 0 {
+        return Err(api_error(StatusCode::CONFLICT,"email already belongs to a Super Admin; use a separate tenant login email"));
+    }
+    let tenant_id = match req.role.as_str() {
+        "boss" if req.tenant_id.is_some() => return Err(api_error(StatusCode::BAD_REQUEST,"boss users cannot be assigned to a tenant")),
+        "boss" => None,
+        role => {
+            let tenant_id = if let Some(id) = req.tenant_id.as_ref() {
+                id.clone()
+            } else {
+                let matches: Vec<String> = sqlx::query_scalar(
+                    "SELECT id FROM tenants WHERE lower(owner_email)=lower(?) AND type=? AND status='active' ORDER BY created_at DESC LIMIT 2",
+                )
+                .bind(req.email.trim())
+                .bind(role)
+                .fetch_all(&state.db)
+                .await
+                .map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+                match matches.as_slice() {
+                    [id] => id.clone(),
+                    [] => return Err(api_error(StatusCode::BAD_REQUEST,"tenant_id required for tenant roles")),
+                    _ => return Err(api_error(StatusCode::BAD_REQUEST,"tenant_id required when multiple tenants match the owner email")),
+                }
+            };
+            let tenant_type: Option<String> = sqlx::query_scalar("SELECT type FROM tenants WHERE id=? AND status='active'")
+                .bind(&tenant_id)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
+            if tenant_type.as_deref() != Some(role) {
+                return Err(api_error(StatusCode::BAD_REQUEST,"user role must match an active tenant type"));
+            }
+            Some(tenant_id)
+        }
+    };
     let salt=SaltString::generate(&mut OsRng); let hash=Argon2::default().hash_password(req.password.as_bytes(),&salt).map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"password hashing failed"))?.to_string();
     let id=Uuid::new_v4().to_string();
     let mut transaction = state.db.begin().await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))?;
-    sqlx::query("INSERT INTO users(id,email,role,tenant_id,password_hash,status,created_at) VALUES (?, ?, ?, ?, ?, 'active', ?)").bind(&id).bind(req.email.trim().to_lowercase()).bind(&req.role).bind(&req.tenant_id).bind(hash).bind(now()).execute(&mut *transaction).await.map_err(|_|api_error(StatusCode::CONFLICT,"user already exists"))?;
+    sqlx::query("INSERT INTO users(id,email,role,tenant_id,password_hash,status,created_at) VALUES (?, ?, ?, ?, ?, 'active', ?)").bind(&id).bind(req.email.trim().to_lowercase()).bind(&req.role).bind(&tenant_id).bind(hash).bind(now()).execute(&mut *transaction).await.map_err(|_|api_error(StatusCode::CONFLICT,"user already exists"))?;
     audit::record(&mut transaction,"user.created",Some(&actor.email),"success",Some(&format!("user={} role={}",id,req.role))).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"audit log write failed"))?;
     transaction.commit().await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"user creation failed"))?;
     Ok((StatusCode::CREATED,Json(json!({"id":id,"status":"active"}))))
@@ -275,8 +314,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/super-admin/approvals",get(boss_approvals))
         .route("/api/ceo/overview",get(ceo_overview)).route("/api/ceo/refresh-checks",post(ceo_refresh)).route("/api/ceo/registry",get(ceo_registry).post(ceo_registry_upsert))
         .route("/api/super-admin/tenants",get(tenants).post(create_tenant)).route("/api/super-admin/users",get(users).post(create_user))
-        .route("/api/ceo",get(not_implemented)).route("/api/development",get(not_implemented)).route("/api/factory",get(not_implemented)).route("/api/marketplace",get(not_implemented)).route("/api/leads",get(not_implemented)).route("/api/support",get(not_implemented))
-        .with_state(state.clone()).merge(crate::development::router(state.clone())).merge(crate::ayra::router(state.clone())).merge(crate::agent::router(state.clone())).merge(crate::panel::router(state))
+        .route("/api/ceo",get(not_implemented)).route("/api/development",get(not_implemented)).route("/api/marketplace",get(not_implemented)).route("/api/leads",get(not_implemented)).route("/api/support",get(not_implemented))
+        .with_state(state.clone()).merge(crate::development::router(state.clone())).merge(crate::ayra::router(state.clone())).merge(crate::agent::router(state.clone())).merge(crate::panel::router(state.clone())).merge(crate::portals::router(state.clone())).merge(crate::operations::router(state))
         .layer(cors_layer()).layer(TraceLayer::new_for_http())
 }
 

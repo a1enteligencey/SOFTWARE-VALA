@@ -31,9 +31,67 @@ pub struct CeoOverviewResponse { pub database_health: String, pub backend_health
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RegistryCounts { pub models: i64, pub agents: i64, pub tools: i64 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TenantEntry { pub id: String, pub name: String, pub tenant_type: String, pub owner_email: String, pub status: String, pub created_at: String }
+pub struct TenantEntry { pub id: String, pub name: String, pub tenant_type: String, pub owner_email: String, pub parent_id: Option<String>, pub status: String, pub created_at: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateTenantRequest { pub name: String, pub tenant_type: String, pub owner_email: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TenantDashboardResponse {
+    pub tenant: TenantEntry,
+    pub children: Vec<TenantEntry>,
+    pub projects: Vec<DevelopmentProjectEntry>,
+    pub tasks: Vec<TenantTaskEntry>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TenantTaskEntry {
+    pub id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub title: String,
+    pub status: String,
+    pub note: Option<String>,
+    pub scheduled_for: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub retries: i64,
+    pub created_at: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateTenantClientRequest { pub name: String, pub owner_email: String, pub password: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateTenantProjectRequest { pub name: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateTenantTaskRequest { pub project_id: String, pub title: String, pub description: Option<String> }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FactoryOverviewResponse {
+    pub queued: i64,
+    pub running: i64,
+    pub completed: i64,
+    pub failed: i64,
+    pub recent_tasks: Vec<TenantTaskEntry>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowserRuntimeStatus {
+    pub configured: bool,
+    pub active_sessions: Option<i64>,
+    pub note: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitReadStatus {
+    pub available: bool,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    pub changed_files: Vec<String>,
+    pub recent_commits: Vec<String>,
+    pub note: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeployReadStatus {
+    pub service_state: String,
+    pub sub_state: String,
+    pub started_at: String,
+    pub recent_logs: Vec<String>,
+    pub note: String,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UserEntry { pub id: String, pub email: String, pub role: String, pub tenant_id: Option<String>, pub status: String, pub created_at: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]

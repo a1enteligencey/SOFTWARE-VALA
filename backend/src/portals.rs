@@ -1,0 +1,537 @@
+use crate::{auth, state::AppState};
+use argon2::{Argon2, PasswordHasher};
+use argon2::password_hash::{rand_core::OsRng, SaltString};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use ayraai_shared::{
+    ApiError, AuthUser, CreateTenantClientRequest, CreateTenantProjectRequest,
+    CreateTenantTaskRequest, DevelopmentProjectEntry, DevelopmentTaskEntry, TenantDashboardResponse,
+    TenantEntry, TenantTaskEntry,
+};
+use chrono::Utc;
+use sqlx::Row;
+use uuid::Uuid;
+
+fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<ApiError>) {
+    (status, Json(ApiError { error: message.to_owned() }))
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339()
+}
+
+async fn tenant_context(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(AuthUser, TenantEntry), (StatusCode, Json<ApiError>)> {
+    let actor = auth::require_roles(state, headers, &["reseller", "franchise", "client"]).await?;
+    let row = sqlx::query(
+        "SELECT t.id,t.name,t.type,t.owner_email,t.parent_id,t.status,t.created_at \
+         FROM users u JOIN tenants t ON t.id=u.tenant_id \
+         WHERE u.id=? AND u.status='active' AND t.status='active' AND t.type=u.role",
+    )
+    .bind(&actor.id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?
+    .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "active tenant membership required"))?;
+    let tenant = TenantEntry {
+        id: row.get("id"),
+        name: row.get("name"),
+        tenant_type: row.get("type"),
+        owner_email: row.get("owner_email"),
+        parent_id: row.get("parent_id"),
+        status: row.get("status"),
+        created_at: row.get("created_at"),
+    };
+    Ok((actor, tenant))
+}
+
+async fn tenant_dashboard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<TenantDashboardResponse>, (StatusCode, Json<ApiError>)> {
+    let (_, tenant) = tenant_context(&state, &headers).await?;
+    let children = if tenant.tenant_type == "client" {
+        Vec::new()
+    } else {
+        sqlx::query(
+            "SELECT id,name,type,owner_email,parent_id,status,created_at FROM tenants \
+             WHERE parent_id=? ORDER BY created_at DESC",
+        )
+        .bind(&tenant.id)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?
+        .into_iter()
+        .map(|row| TenantEntry {
+            id: row.get("id"),
+            name: row.get("name"),
+            tenant_type: row.get("type"),
+            owner_email: row.get("owner_email"),
+            parent_id: row.get("parent_id"),
+            status: row.get("status"),
+            created_at: row.get("created_at"),
+        })
+        .collect()
+    };
+    let projects = sqlx::query(
+        "SELECT id,name,status,created_at FROM projects \
+         WHERE tenant_id=? OR (?!='client' AND tenant_id IN \
+             (SELECT id FROM tenants WHERE parent_id=?)) \
+         ORDER BY created_at DESC LIMIT 100",
+    )
+    .bind(&tenant.id)
+    .bind(&tenant.tenant_type)
+    .bind(&tenant.id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?
+    .into_iter()
+    .map(|row| DevelopmentProjectEntry {
+        id: row.get("id"),
+        name: row.get("name"),
+        status: row.get("status"),
+        created_at: row.get("created_at"),
+    })
+    .collect();
+    let tasks = sqlx::query(
+        "SELECT t.id,t.project_id,p.name AS project_name,t.title,t.status,t.note,t.scheduled_for, \
+             t.started_at,t.completed_at,t.retries,t.created_at \
+         FROM tasks t JOIN projects p ON p.id=t.project_id \
+         WHERE p.tenant_id=? OR (?!='client' AND p.tenant_id IN \
+             (SELECT id FROM tenants WHERE parent_id=?)) \
+         ORDER BY t.created_at DESC LIMIT 100",
+    )
+    .bind(&tenant.id)
+    .bind(&tenant.tenant_type)
+    .bind(&tenant.id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?
+    .into_iter()
+    .map(|row| TenantTaskEntry {
+        id: row.get("id"),
+        project_id: row.get("project_id"),
+        project_name: row.get("project_name"),
+        title: row.get("title"),
+        status: row.get("status"),
+        note: row.get("note"),
+        scheduled_for: row.get("scheduled_for"),
+        started_at: row.get("started_at"),
+        completed_at: row.get("completed_at"),
+        retries: row.get("retries"),
+        created_at: row.get("created_at"),
+    })
+    .collect();
+    Ok(Json(TenantDashboardResponse { tenant, children, projects, tasks }))
+}
+
+async fn create_client(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateTenantClientRequest>,
+) -> Result<(StatusCode, Json<TenantEntry>), (StatusCode, Json<ApiError>)> {
+    let (actor, parent) = tenant_context(&state, &headers).await?;
+    if parent.tenant_type == "client" {
+        return Err(api_error(StatusCode::FORBIDDEN, "client tenants cannot create child tenants"));
+    }
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    let name = request.name.trim();
+    let email = request.owner_email.trim().to_lowercase();
+    let email_parts: Vec<_> = email.split('@').collect();
+    if name.is_empty() || name.len() > 120 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "client name must be 1-120 characters"));
+    }
+    if email_parts.len() != 2 || email_parts[0].is_empty() || !email_parts[1].contains('.') {
+        return Err(api_error(StatusCode::BAD_REQUEST, "valid owner email required"));
+    }
+    if request.password.len() < 12 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "password must be at least 12 characters"));
+    }
+    let password_hash = Argon2::default()
+        .hash_password(request.password.as_bytes(), &SaltString::generate(&mut OsRng))
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed"))?
+        .to_string();
+    let id = Uuid::new_v4().to_string();
+    let user_id = Uuid::new_v4().to_string();
+    let created_at = now();
+    let mut transaction = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    sqlx::query(
+        "INSERT INTO tenants(id,name,type,owner_email,parent_id,status,created_at) \
+         VALUES(?,?, 'client', ?, ?, 'active', ?)",
+    )
+    .bind(&id)
+    .bind(name)
+    .bind(&email)
+    .bind(&parent.id)
+    .bind(&created_at)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|_| api_error(StatusCode::CONFLICT, "client tenant could not be created"))?;
+    sqlx::query(
+        "INSERT INTO users(id,email,role,tenant_id,password_hash,status,created_at) \
+         VALUES(?, ?, 'client', ?, ?, 'active', ?)",
+    )
+    .bind(&user_id)
+    .bind(&email)
+    .bind(&id)
+    .bind(password_hash)
+    .bind(&created_at)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|_| api_error(StatusCode::CONFLICT, "client owner account already exists"))?;
+    crate::audit::record(
+        &mut transaction,
+        "tenant.client.created",
+        Some(&actor.email),
+        "success",
+        Some(&format!("tenant={id} parent={}", parent.id)),
+    )
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "client tenant creation failed"))?;
+    Ok((StatusCode::CREATED, Json(TenantEntry {
+        id,
+        name: name.to_owned(),
+        tenant_type: "client".to_owned(),
+        owner_email: email,
+        parent_id: Some(parent.id),
+        status: "active".to_owned(),
+        created_at,
+    })))
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateTenantProjectRequest>,
+) -> Result<(StatusCode, Json<DevelopmentProjectEntry>), (StatusCode, Json<ApiError>)> {
+    let (actor, tenant) = tenant_context(&state, &headers).await?;
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    let name = request.name.trim();
+    if name.is_empty() || name.len() > 120 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "project name must be 1-120 characters"));
+    }
+    let id = Uuid::new_v4().to_string();
+    let created_at = now();
+    let mut transaction = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    sqlx::query(
+        "INSERT INTO projects(id,name,owner_email,tenant_id,status,created_at) \
+         VALUES(?,?,?,?,'active',?)",
+    )
+    .bind(&id)
+    .bind(name)
+    .bind(&actor.email)
+    .bind(&tenant.id)
+    .bind(&created_at)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|_| api_error(StatusCode::CONFLICT, "project name already exists for this owner"))?;
+    crate::audit::record(
+        &mut transaction,
+        "tenant.project.created",
+        Some(&actor.email),
+        "success",
+        Some(&format!("project={id} tenant={}", tenant.id)),
+    )
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "project creation failed"))?;
+    Ok((StatusCode::CREATED, Json(DevelopmentProjectEntry {
+        id,
+        name: name.to_owned(),
+        status: "active".to_owned(),
+        created_at,
+    })))
+}
+
+async fn create_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateTenantTaskRequest>,
+) -> Result<(StatusCode, Json<DevelopmentTaskEntry>), (StatusCode, Json<ApiError>)> {
+    let (actor, tenant) = tenant_context(&state, &headers).await?;
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    let project = sqlx::query(
+        "SELECT id FROM projects WHERE id=? AND \
+         (tenant_id=? OR (?!='client' AND tenant_id IN (SELECT id FROM tenants WHERE parent_id=?)))",
+    )
+    .bind(&request.project_id)
+    .bind(&tenant.id)
+    .bind(&tenant.tenant_type)
+    .bind(&tenant.id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?
+    .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "project not found"))?;
+    let project_id: String = project.get("id");
+    let title = request.title.trim();
+    if title.is_empty() || title.len() > 500 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "task title must be 1-500 characters"));
+    }
+    let description = request.description.as_deref()
+        .map(str::trim).filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(4000).collect::<String>());
+    let id = Uuid::new_v4().to_string();
+    let timestamp = now();
+    let mut transaction = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    sqlx::query(
+        "INSERT INTO tasks(id,project_id,title,description,status,note,created_by,created_at,updated_at) \
+         VALUES(?,?,?,?, 'queued','Queued for AYRA task runner.',?,?,?)",
+    )
+    .bind(&id)
+    .bind(&project_id)
+    .bind(title)
+    .bind(description.as_deref())
+    .bind(&actor.email)
+    .bind(&timestamp)
+    .bind(&timestamp)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "task could not be queued"))?;
+    crate::audit::record(
+        &mut transaction,
+        "task.queued",
+        Some(&actor.email),
+        "success",
+        Some(&format!("project={project_id} task={id} tenant={}", tenant.id)),
+    )
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "task queue save failed"))?;
+    Ok((StatusCode::CREATED, Json(DevelopmentTaskEntry {
+        id,
+        project_id,
+        title: title.to_owned(),
+        description,
+        status: "queued".to_owned(),
+        note: Some("Queued for AYRA task runner.".to_owned()),
+        scheduled_for: None,
+        started_at: None,
+        completed_at: None,
+        retries: 0,
+        created_at: timestamp.clone(),
+        updated_at: timestamp,
+    })))
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/tenant/dashboard", get(tenant_dashboard))
+        .route("/api/tenant/clients", post(create_client))
+        .route("/api/tenant/projects", post(create_project))
+        .route("/api/tenant/tasks", post(create_task))
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{app, db};
+    use axum::{body::{to_bytes, Body}, http::{Method, Request}};
+    use std::{collections::HashMap, sync::Arc};
+    use tempfile::TempDir;
+    use tokio::sync::Mutex;
+    use tower::ServiceExt;
+
+    async fn test_state(root: &TempDir) -> AppState {
+        let db = db::connect(root.path().join("portals.db").to_str().unwrap()).await.unwrap();
+        db::migrate(&db).await.unwrap();
+        AppState { db, bootstrap_token: None, login_attempts: Arc::new(Mutex::new(HashMap::new())) }
+    }
+
+    async fn seed_tenant(state: &AppState, role: &str, email: &str, parent_id: Option<&str>) -> (String, String) {
+        let tenant_id = Uuid::new_v4().to_string();
+        let user_id = Uuid::new_v4().to_string();
+        let session_id = Uuid::new_v4().to_string();
+        let timestamp = now();
+        sqlx::query("INSERT INTO tenants(id,name,type,owner_email,parent_id,status,created_at) VALUES(?,?,?, ?,?,'active',?)")
+            .bind(&tenant_id).bind(format!("{role} tenant")).bind(role).bind(email).bind(parent_id).bind(&timestamp)
+            .execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO users(id,email,role,tenant_id,password_hash,status,created_at) VALUES(?,?,?,?,'unused','active',?)")
+            .bind(&user_id).bind(email).bind(role).bind(&tenant_id).bind(&timestamp)
+            .execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,admin_id,actor_kind,expires_at,created_at) VALUES(?,?,'user','2099-01-01T00:00:00Z',?)")
+            .bind(&session_id).bind(&user_id).bind(&timestamp).execute(&state.db).await.unwrap();
+        (tenant_id, session_id)
+    }
+
+    fn request(method: Method, uri: &str, session: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("cookie", format!("ayra_session={session}; ayra_csrf=test-token"))
+            .header("x-csrf-token", "test-token")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn parent_tenant_can_create_child_client_and_queue_scoped_work() {
+        let root = TempDir::new().unwrap();
+        let state = test_state(&root).await;
+        let (_, session) = seed_tenant(&state, "franchise", "owner@example.test", None).await;
+        let app = app::router(state.clone());
+        let response = app.clone().oneshot(request(
+            Method::POST,
+            "/api/tenant/clients",
+            &session,
+            r#"{"name":"Client One","owner_email":"client@example.test","password":"long-enough-password"}"#,
+        )).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let client: TenantEntry = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+        assert!(client.parent_id.is_some());
+        let response = app.clone().oneshot(request(
+            Method::POST,
+            "/api/auth/login",
+            &session,
+            r#"{"email":"client@example.test","password":"long-enough-password"}"#,
+        )).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let login: ayraai_shared::AuthResponse = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+        assert_eq!(login.user.unwrap().role, "client");
+
+        let response = app.clone().oneshot(request(
+            Method::POST,
+            "/api/tenant/projects",
+            &session,
+            r#"{"name":"Portal project"}"#,
+        )).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let project: DevelopmentProjectEntry = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+
+        let task_request = serde_json::json!({"project_id":project.id,"title":"Portal task","description":"MVP task"}).to_string();
+        let response = app.clone().oneshot(request(Method::POST, "/api/tenant/tasks", &session, &task_request)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let response = app.oneshot(request(Method::GET, "/api/tenant/dashboard", &session, "")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let dashboard: TenantDashboardResponse = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+        assert_eq!(dashboard.children.len(), 1);
+        assert_eq!(dashboard.projects.len(), 1);
+        assert_eq!(dashboard.tasks.len(), 1);
+        assert_eq!(dashboard.tasks[0].status, "queued");
+    }
+
+    #[tokio::test]
+    async fn client_tenant_cannot_create_children_or_access_another_tenants_project() {
+        let root = TempDir::new().unwrap();
+        let state = test_state(&root).await;
+        let (_, session) = seed_tenant(&state, "client", "client@example.test", None).await;
+        let (other_tenant, _) = seed_tenant(&state, "client", "other@example.test", None).await;
+        let other_project = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO projects(id,name,owner_email,tenant_id,status,created_at) VALUES(?, 'Private', 'other@example.test', ?, 'active', ?)")
+            .bind(&other_project).bind(&other_tenant).bind(now()).execute(&state.db).await.unwrap();
+        let app = app::router(state.clone());
+        let response = app.clone().oneshot(request(
+            Method::POST,
+            "/api/tenant/clients",
+            &session,
+            r#"{"name":"Not allowed","owner_email":"x@example.test","password":"long-enough-password"}"#,
+        )).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = serde_json::json!({"project_id":other_project,"title":"Cross tenant task","description":null}).to_string();
+        let response = app.oneshot(request(Method::POST, "/api/tenant/tasks", &session, &body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let project_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE tenant_id=?").bind(other_tenant).fetch_one(&state.db).await.unwrap();
+        assert_eq!(project_count, 1);
+    }
+
+    #[tokio::test]
+    async fn additive_migration_backfills_unique_tenant_owner_and_projects() {
+        let root = TempDir::new().unwrap();
+        let state = test_state(&root).await;
+        let tenant_id = Uuid::new_v4().to_string();
+        let project_id = Uuid::new_v4().to_string();
+        let timestamp = now();
+        sqlx::query("INSERT INTO tenants(id,name,type,owner_email,status,created_at) VALUES(?,'Reseller','reseller','owner@example.test','active',?)")
+            .bind(&tenant_id).bind(&timestamp).execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO users(id,email,role,tenant_id,password_hash,status,created_at) VALUES('legacy-user','owner@example.test','reseller',NULL,'unused','active',?)")
+            .bind(&timestamp).execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO projects(id,name,owner_email,status,created_at) VALUES(?,'Legacy project','owner@example.test','active',?)")
+            .bind(&project_id).bind(&timestamp).execute(&state.db).await.unwrap();
+
+        db::migrate(&state.db).await.unwrap();
+
+        let user_tenant: Option<String> = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id='legacy-user'")
+            .fetch_one(&state.db).await.unwrap();
+        let project_tenant: Option<String> = sqlx::query_scalar("SELECT tenant_id FROM projects WHERE id=?")
+            .bind(project_id).fetch_one(&state.db).await.unwrap();
+        assert_eq!(user_tenant.as_deref(), Some(tenant_id.as_str()));
+        assert_eq!(project_tenant.as_deref(), Some(tenant_id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn super_admin_can_provision_existing_tenant_owner_by_matching_role_and_email() {
+        let root = TempDir::new().unwrap();
+        let state = test_state(&root).await;
+        let tenant_id = Uuid::new_v4().to_string();
+        let timestamp = now();
+        sqlx::query("INSERT INTO tenants(id,name,type,owner_email,status,created_at) VALUES(?,'Existing','reseller','owner@example.test','active',?)")
+            .bind(&tenant_id).bind(&timestamp).execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO super_admins(id,email,password_hash,role,created_at) VALUES('admin','admin@example.test','unused','super_admin',?)")
+            .bind(&timestamp).execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,admin_id,actor_kind,expires_at,created_at) VALUES('admin-session','admin','super_admin','2099-01-01T00:00:00Z',?)")
+            .bind(&timestamp).execute(&state.db).await.unwrap();
+
+        let app = app::router(state.clone());
+        let admin_email_request = serde_json::json!({
+            "email":"admin@example.test",
+            "password":"long-enough-password",
+            "role":"reseller",
+            "tenant_id":tenant_id,
+        }).to_string();
+        let response = app.clone().oneshot(request(
+            Method::POST,
+            "/api/super-admin/users",
+            "admin-session",
+            &admin_email_request,
+        )).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let admin_user_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM users WHERE lower(email)='admin@example.test'",
+        ).fetch_one(&state.db).await.unwrap();
+        assert_eq!(admin_user_count, 0);
+
+        let response = app.clone().oneshot(request(
+            Method::POST,
+            "/api/super-admin/users",
+            "admin-session",
+            r#"{"email":"owner@example.test","password":"long-enough-password","role":"reseller","tenant_id":null}"#,
+        )).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let membership: Option<String> = sqlx::query_scalar("SELECT tenant_id FROM users WHERE email='owner@example.test'")
+            .fetch_one(&state.db).await.unwrap();
+        assert_eq!(membership.as_deref(), Some(tenant_id.as_str()));
+
+        let response = app.clone().oneshot(request(
+            Method::POST,
+            "/api/auth/login",
+            "admin-session",
+            r#"{"email":"owner@example.test","password":"long-enough-password"}"#,
+        )).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = response.headers().get("set-cookie").unwrap().to_str().unwrap()
+            .split(';').next().unwrap().split_once('=').unwrap().1.to_owned();
+        let response = app.oneshot(request(Method::GET, "/api/tenant/dashboard", &session, "")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}

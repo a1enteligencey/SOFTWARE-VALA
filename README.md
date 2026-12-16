@@ -5,7 +5,7 @@ Fresh Rust workspace for the AYRA AI control plane.
 ## Components
 
 - `backend`: Axum + Tokio, SQLite, Argon2, secure sessions, CSRF, rate limiting, RBAC, audit logs, Boss approvals, CEO runtime registry, tenants, and users.
-- `frontend`: Leptos + WASM Super Admin, Boss Approval, CEO Control, Tenants & Roles, and honest placeholders for later modules.
+- `frontend`: Leptos + WASM Super Admin, Boss Approval, CEO Control, tenant workspaces, task Factory, and read-only Browser AI/Git/Deploy status pages.
 - `shared`: API contracts shared by backend and frontend.
 
 ## Secure bootstrap
@@ -36,6 +36,12 @@ Ollama (`qwen2.5:14b-instruct-q4_K_M`) is the default when reachable; if it is u
 Task queueing occurs only for explicit requests such as `Please add a task: verify the project`; the task is attached to the authenticated owner's selected (or first available) project. The backend starts a Rust worker that checks eligible tasks every five seconds and uses the configured Ollama model for language-only execution. The worker has no browser, file-edit, deployment, or other external-action tools; it reports such requests as failed instead of claiming they were performed. Failed attempts are retried once after a short delay, then marked permanently failed. Tasks scheduled through the Day Tasks panel use `Asia/Kolkata` and are stored as UTC timestamps. Results, notes, retry counts, and lifecycle timestamps are persisted, with terminal results added to AYRA conversation history. SIGTERM stops new claims and lets an active task finish.
 
 The Key Vault is disabled unless `AYRA_VAULT_SECRET` is set in `/etc/ayraai/backend.env`; no development fallback key is used. Without it, create/reveal/delete requests return HTTP 503. Conversation memory is limited to the authenticated owner and an owner-verified selected project.
+
+## Tenant portals and operations modules
+
+Reseller and franchise users have tenant-scoped dashboards and may create client tenants with an initial client login. Super Admins can provision an existing tenant owner by creating a user with the matching owner email and role; ambiguous matches require an explicit tenant ID, which is shown in the tenant list. A tenant login must use an email not already assigned to a Super Admin. Client users can create projects and queue AYRA tasks. A reseller/franchise can view its direct client tenants and their projects/tasks; client users cannot access sibling or parent tenant data. Tenant/project relationships are stored with additive migrations, and tenant writes are audited.
+
+Factory reads the real task queue and lets Super Admins queue work against existing projects. Browser AI reports whether `AYRAAI_BROWSER_URL` is configured, but does not connect to or control a browser yet. Git displays read-only status/history from `AYRAAI_REPOSITORY_DIR` (default `/opt/softwarevala/repository`). Deploy displays read-only `systemd` service state and attempts the last 25 journal entries; journal access errors are shown explicitly rather than hidden. Git writes, browser automation, and deployment actions are intentionally disabled; missing integrations or permissions are reported as unavailable rather than shown as ready.
 
 Talking video and WebRTC require `DID_API_KEY` and a publicly accessible HTTPS image URL. `AVATAR_API_KEY` is accepted only as a legacy compatibility alias. When the D-ID key is missing, the D-ID endpoints return HTTP 503 with the exact required environment variable and runtime file path. `LOOK_{BLAZER}_{BUN}_URL` has priority over `LOOK_{BLAZER}_URL`, which has priority over `AVATAR_IMAGE_URL`; these URLs are image mappings, not generated wardrobe assets. Accent-specific `VOICE_*_ID` values override `AVATAR_VOICE_ID`. Missing configuration is reported as unavailable; secrets and fake image URLs are never returned as ready.
 

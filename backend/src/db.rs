@@ -101,12 +101,25 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     add_column_if_missing(db, "boss_approvals", "payload_json", "TEXT NOT NULL DEFAULT '{}'").await?;
     add_column_if_missing(db, "boss_approvals", "decision_reason", "TEXT").await?;
     add_column_if_missing(db, "sessions", "actor_kind", "TEXT NOT NULL DEFAULT 'super_admin'").await?;
+    add_column_if_missing(db, "tenants", "parent_id", "TEXT REFERENCES tenants(id) ON DELETE SET NULL").await?;
+    add_column_if_missing(db, "projects", "tenant_id", "TEXT REFERENCES tenants(id) ON DELETE SET NULL").await?;
     add_column_if_missing(db, "tasks", "scheduled_for", "TEXT").await?;
     add_column_if_missing(db, "tasks", "started_at", "TEXT").await?;
     add_column_if_missing(db, "tasks", "completed_at", "TEXT").await?;
     add_column_if_missing(db, "tasks", "result_json", "TEXT").await?;
     add_column_if_missing(db, "tasks", "retries", "INTEGER NOT NULL DEFAULT 0").await?;
     add_column_if_missing(db, "tasks", "next_check_at", "TEXT").await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_tenants_parent ON tenants(parent_id); CREATE INDEX IF NOT EXISTS idx_projects_tenant ON projects(tenant_id);")
+        .execute(db).await?;
+    sqlx::query(
+        "UPDATE users SET tenant_id=( \
+            SELECT t.id FROM tenants t WHERE lower(t.owner_email)=lower(users.email) AND t.type=users.role \
+         ) WHERE tenant_id IS NULL AND role IN ('reseller','franchise','client') AND \
+             (SELECT COUNT(*) FROM tenants t WHERE lower(t.owner_email)=lower(users.email) AND t.type=users.role)=1",
+    )
+        .execute(db).await?;
+    sqlx::query("UPDATE projects SET tenant_id=(SELECT u.tenant_id FROM users u WHERE u.email=projects.owner_email) WHERE tenant_id IS NULL AND EXISTS (SELECT 1 FROM users u WHERE u.email=projects.owner_email AND u.tenant_id IS NOT NULL)")
+        .execute(db).await?;
     let session_foreign_keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_list('sessions')")
         .fetch_one(db).await?;
     if session_foreign_keys > 0 {

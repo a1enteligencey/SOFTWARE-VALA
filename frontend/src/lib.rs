@@ -227,8 +227,8 @@ fn route()->String{web_sys::window().and_then(|w|w.location().pathname().ok()).u
 }
 
 #[component] fn Sidebar(role: String)->impl IntoView{
- let items=if role=="boss" { vec![("Boss Approval","/boss","✓")]} else { vec![("Overview","/","⌂"),("Boss Approval","/boss","✓"),("AYRA AI CEO","/ceo","AI"),("Tenants & Roles","/super-admin/tenants","T"),("Development","/development","D"),("Ayra Agent","/ayra-agent","A"),("Factory","/factory","F"),("Marketplace","/marketplace","M"),("Leads","/leads","L"),("Support","/support","S"),("Settings","/settings","⚙"),("SEO","/seo","S")]}; let current=route();
- view!{<aside class="sidebar"><Brand/><nav>{items.into_iter().map(|(label,path,icon)|{let active=current==path|| (path=="/"&&current=="/");view!{<a class=if active{"nav-item active"}else{"nav-item"} href=path><span class="nav-icon">{icon}</span><span>{label}</span>{if path!="/"&&matches!(path,"/development"|"/factory"|"/marketplace"|"/leads"|"/support"|"/settings"){view!{<small>"Phase 2"</small>}.into_any()}else{().into_any()}}</a>}}).collect_view()}</nav><div class="sidebar-foot"><span class="status-dot success"></span><span>"Secure session"</span></div></aside>}
+ let items=if role=="boss" { vec![("Boss Approval","/boss","✓")]} else { vec![("Overview","/","⌂"),("Boss Approval","/boss","✓"),("AYRA AI CEO","/ceo","AI"),("Tenants & Roles","/super-admin/tenants","T"),("Development","/development","D"),("Ayra Agent","/ayra-agent","A"),("Factory","/factory","F"),("Browser AI","/browser-ai","B"),("Git","/git","G"),("Deploy","/deploy","↗"),("Marketplace","/marketplace","M"),("Leads","/leads","L"),("Support","/support","S"),("Settings","/settings","⚙"),("SEO","/seo","S")]}; let current=route();
+ view!{<aside class="sidebar"><Brand/><nav>{items.into_iter().map(|(label,path,icon)|{let active=current==path|| (path=="/"&&current=="/");view!{<a class=if active{"nav-item active"}else{"nav-item"} href=path><span class="nav-icon">{icon}</span><span>{label}</span>{if path!="/"&&matches!(path,"/development"|"/marketplace"|"/leads"|"/support"|"/settings"){view!{<small>"Phase 2"</small>}.into_any()}else{().into_any()}}</a>}}).collect_view()}</nav><div class="sidebar-foot"><span class="status-dot success"></span><span>"Secure session"</span></div></aside>}
 }
 
 #[component]
@@ -245,7 +245,7 @@ fn Topbar(role: String, active_tool: RwSignal<String>, language: RwSignal<String
         <header class="topbar">
             <div class="topbar-title">
                 <span class="eyebrow">"CONTROL CENTER"</span>
-                <h1>{move||match route().as_str(){"/boss"=>"Boss Approval", "/ceo"=>"AYRA AI CEO Control", "/super-admin/tenants"=>"Tenants & Roles", "/development"=>"Development #3", _=>"Super Admin Overview"}}</h1>
+                <h1>{move||match route().as_str(){"/boss"=>"Boss Approval", "/ceo"=>"AYRA AI CEO Control", "/super-admin/tenants"=>"Tenants & Roles", "/development"=>"Development #3", "/factory"=>"Factory", "/browser-ai"=>"Browser AI", "/git"=>"Git", "/deploy"=>"Deploy & Monitor", _=>"Super Admin Overview"}}</h1>
             </div>
             <div class="topbar-actions" aria-label="Global actions">
                 <span class="ayra-status-chip" role="status"><span class="status-dot success"></span>{move||status.get()}</span>
@@ -491,7 +491,143 @@ fn StatusCard(title: &'static str, entry: impl Fn() -> Option<CeoRegistryEntry> 
 }
 
 
-#[component] fn TenantsPage(csrf:RwSignal<String>)->impl IntoView{let tenants=RwSignal::new(Vec::<TenantEntry>::new());let users=RwSignal::new(Vec::<UserEntry>::new());let error=RwSignal::new(String::new());let name=RwSignal::new(String::new());let owner=RwSignal::new(String::new());let kind=RwSignal::new("reseller".to_owned());let email=RwSignal::new(String::new());let password=RwSignal::new(String::new());let role=RwSignal::new("reseller".to_owned());let tenant_id=RwSignal::new(String::new());let load=move||{spawn_local(async move{if let Ok((_,v))=api::<Vec<TenantEntry>>("GET","/api/super-admin/tenants",None,None).await{tenants.set(v)}if let Ok((_,v))=api::<Vec<UserEntry>>("GET","/api/super-admin/users",None,None).await{users.set(v)}})};load();let create_tenant=move|ev:leptos::ev::SubmitEvent|{ev.prevent_default();let body=serde_json::to_string(&CreateTenantRequest{name:name.get(),tenant_type:kind.get(),owner_email:owner.get()}).unwrap();let token=csrf.get();spawn_local(async move{match api::<serde_json::Value>("POST","/api/super-admin/tenants",Some(&body),Some(&token)).await{Ok(_)=>{name.set(String::new());owner.set(String::new());load();},Err(m)=>error.set(m)}})};let create_user=move|ev:leptos::ev::SubmitEvent|{ev.prevent_default();let body=serde_json::to_string(&CreateUserRequest{email:email.get(),password:password.get(),role:role.get(),tenant_id:if tenant_id.get().is_empty(){None}else{Some(tenant_id.get())}}).unwrap();let token=csrf.get();spawn_local(async move{match api::<serde_json::Value>("POST","/api/super-admin/users",Some(&body),Some(&token)).await{Ok(_)=>{email.set(String::new());password.set(String::new());load();},Err(m)=>error.set(m)}})};view!{<div class="page"><div class="page-heading"><div><span class="eyebrow">"FOUNDATION"</span><h2>"Tenants & Roles"</h2><p>"Create real tenant and role records; passwords are hashed."</p></div></div><div class="content-grid"><article class="panel-card"><h3>"Create tenant"</h3><form class="stack-form" on:submit=create_tenant><label><span>"Tenant name"</span><input prop:value=move||name.get() on:input=move|ev|name.set(event_target_value(&ev)) required/></label><label><span>"Owner email"</span><input type="email" prop:value=move||owner.get() on:input=move|ev|owner.set(event_target_value(&ev)) required/></label><label><span>"Type"</span><select prop:value=move||kind.get() on:change=move|ev|kind.set(event_target_value(&ev))><option value="reseller">"Reseller"</option><option value="franchise">"Franchise"</option><option value="client">"Client"</option></select></label><button class="primary-button">"Create tenant"</button></form></article><article class="panel-card"><h3>"Create user"</h3><form class="stack-form" on:submit=create_user><label><span>"Email"</span><input type="email" prop:value=move||email.get() on:input=move|ev|email.set(event_target_value(&ev)) required/></label><label><span>"Password"</span><input type="password" prop:value=move||password.get() on:input=move|ev|password.set(event_target_value(&ev)) required/></label><label><span>"Role"</span><select prop:value=move||role.get() on:change=move|ev|role.set(event_target_value(&ev))><option value="reseller">"Reseller"</option><option value="franchise">"Franchise"</option><option value="client">"Client"</option><option value="boss">"Boss"</option></select></label><label><span>"Tenant ID (optional)"</span><input prop:value=move||tenant_id.get() on:input=move|ev|tenant_id.set(event_target_value(&ev))/></label><button class="primary-button">"Create user"</button></form></article></div><p class="dashboard-error">{move||error.get()}</p><div class="content-grid"><article class="panel-card"><h3>"Tenants"</h3>{move||if tenants.get().is_empty(){view!{<EmptyState title="No tenants"/>}.into_any()}else{tenants.get().into_iter().map(|t|view!{<div class="record-row"><strong>{t.name}</strong><span>{t.tenant_type}</span><small>{t.owner_email}</small></div>}).collect_view().into_any()}}</article><article class="panel-card"><h3>"Users"</h3>{move||if users.get().is_empty(){view!{<EmptyState title="No users"/>}.into_any()}else{users.get().into_iter().map(|u|view!{<div class="record-row"><strong>{u.email}</strong><span>{u.role}</span><small>{u.status}</small></div>}).collect_view().into_any()}}</article></div></div>}}
+fn load_tenants_page(
+    tenants: RwSignal<Vec<TenantEntry>>,
+    users: RwSignal<Vec<UserEntry>>,
+    error: RwSignal<String>,
+) {
+    spawn_local(async move {
+        match api::<Vec<TenantEntry>>("GET", "/api/super-admin/tenants", None, None).await {
+            Ok((_, value)) => tenants.set(value),
+            Err(message) => {
+                error.set(message);
+                return;
+            }
+        }
+        match api::<Vec<UserEntry>>("GET", "/api/super-admin/users", None, None).await {
+            Ok((_, value)) => users.set(value),
+            Err(message) => error.set(message),
+        }
+    });
+}
+
+#[component]
+fn TenantsPage(csrf: RwSignal<String>) -> impl IntoView {
+    let tenants = RwSignal::new(Vec::<TenantEntry>::new());
+    let users = RwSignal::new(Vec::<UserEntry>::new());
+    let error = RwSignal::new(String::new());
+    let name = RwSignal::new(String::new());
+    let owner = RwSignal::new(String::new());
+    let kind = RwSignal::new("reseller".to_owned());
+    let email = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let role = RwSignal::new("reseller".to_owned());
+    let tenant_id = RwSignal::new(String::new());
+    load_tenants_page(tenants, users, error);
+
+    let create_tenant = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        let body = serde_json::to_string(&CreateTenantRequest {
+            name: name.get(),
+            tenant_type: kind.get(),
+            owner_email: owner.get(),
+        }).unwrap();
+        let token = csrf.get();
+        spawn_local(async move {
+            match api::<serde_json::Value>("POST", "/api/super-admin/tenants", Some(&body), Some(&token)).await {
+                Ok(_) => {
+                    name.set(String::new());
+                    owner.set(String::new());
+                    load_tenants_page(tenants, users, error);
+                }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    let create_user = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        let body = serde_json::to_string(&CreateUserRequest {
+            email: email.get(),
+            password: password.get(),
+            role: role.get(),
+            tenant_id: if tenant_id.get().is_empty() { None } else { Some(tenant_id.get()) },
+        }).unwrap();
+        let token = csrf.get();
+        spawn_local(async move {
+            match api::<serde_json::Value>("POST", "/api/super-admin/users", Some(&body), Some(&token)).await {
+                Ok(_) => {
+                    email.set(String::new());
+                    password.set(String::new());
+                    tenant_id.set(String::new());
+                    load_tenants_page(tenants, users, error);
+                }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    view! {
+        <div class="page">
+            <div class="page-heading">
+                <div><span class="eyebrow">"FOUNDATION"</span><h2>"Tenants & Roles"</h2><p>"Create real tenant and role records; passwords are hashed."</p></div>
+            </div>
+            <div class="content-grid">
+                <article class="panel-card">
+                    <h3>"Create tenant"</h3>
+                    <form class="stack-form" on:submit=create_tenant>
+                        <label><span>"Tenant name"</span><input prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event)) required/></label>
+                        <label><span>"Owner email"</span><input type="email" prop:value=move || owner.get() on:input=move |event| owner.set(event_target_value(&event)) required/></label>
+                        <label><span>"Type"</span><select prop:value=move || kind.get() on:change=move |event| kind.set(event_target_value(&event))><option value="reseller">"Reseller"</option><option value="franchise">"Franchise"</option><option value="client">"Client"</option></select></label>
+                        <button class="primary-button">"Create tenant"</button>
+                    </form>
+                </article>
+                <article class="panel-card">
+                    <h3>"Create user"</h3>
+                    <p class="hint">"Matching owner email and role auto-links one tenant. Use a separate email from any Super Admin; enter a Tenant ID if the match is ambiguous."</p>
+                    <form class="stack-form" on:submit=create_user>
+                        <label><span>"Email"</span><input type="email" prop:value=move || email.get() on:input=move |event| email.set(event_target_value(&event)) required/></label>
+                        <label><span>"Password"</span><input type="password" minlength="12" prop:value=move || password.get() on:input=move |event| password.set(event_target_value(&event)) required/></label>
+                        <label><span>"Role"</span><select prop:value=move || role.get() on:change=move |event| role.set(event_target_value(&event))><option value="reseller">"Reseller"</option><option value="franchise">"Franchise"</option><option value="client">"Client"</option><option value="boss">"Boss"</option></select></label>
+                        <label><span>"Tenant ID (optional)"</span><input prop:value=move || tenant_id.get() on:input=move |event| tenant_id.set(event_target_value(&event))/></label>
+                        <button class="primary-button">"Create user"</button>
+                    </form>
+                </article>
+            </div>
+            <p class="dashboard-error" role="alert">{move || error.get()}</p>
+            <div class="content-grid">
+                <article class="panel-card">
+                    <h3>"Tenants"</h3>
+                    {move || if tenants.get().is_empty() {
+                        view! { <EmptyState title="No tenants"/> }.into_any()
+                    } else {
+                        tenants.get().into_iter().map(|tenant| view! {
+                            <div class="record-row">
+                                <strong>{tenant.name}</strong>
+                                <span>{tenant.tenant_type}</span>
+                                <small>{tenant.owner_email}</small>
+                                <code>{tenant.id}</code>
+                            </div>
+                        }).collect_view().into_any()
+                    }}
+                </article>
+                <article class="panel-card">
+                    <h3>"Users"</h3>
+                    {move || if users.get().is_empty() {
+                        view! { <EmptyState title="No users"/> }.into_any()
+                    } else {
+                        users.get().into_iter().map(|user| view! {
+                            <div class="record-row">
+                                <strong>{user.email}</strong>
+                                <span>{user.role}</span>
+                                <small>{user.status}</small>
+                                {user.tenant_id.map(|id| view! { <code>{id}</code> })}
+                            </div>
+                        }).collect_view().into_any()
+                    }}
+                </article>
+            </div>
+        </div>
+    }
+}
 
 #[component]
 fn AyraAvatarVideo(
@@ -1259,6 +1395,369 @@ fn Placeholder(path:String)->impl IntoView{
     view!{<div class="page"><div class="placeholder"><span class="eyebrow">"HONEST PLACEHOLDER"</span><h2>{label}</h2><p>"This module is not implemented yet. No sample data or fake status is shown."</p></div></div>}
 }
 
+fn load_tenant_portal(
+    dashboard: RwSignal<Option<TenantDashboardResponse>>,
+    error: RwSignal<String>,
+) {
+    spawn_local(async move {
+        match api::<TenantDashboardResponse>("GET", "/api/tenant/dashboard", None, None).await {
+            Ok((_, value)) => {
+                dashboard.set(Some(value));
+                error.set(String::new());
+            }
+            Err(message) => error.set(message),
+        }
+    });
+}
+
+#[component]
+fn TenantPortal(csrf: RwSignal<String>, actor: AuthUser) -> impl IntoView {
+    let dashboard = RwSignal::new(None::<TenantDashboardResponse>);
+    let error = RwSignal::new(String::new());
+    let client_name = RwSignal::new(String::new());
+    let client_email = RwSignal::new(String::new());
+    let client_password = RwSignal::new(String::new());
+    let project_name = RwSignal::new(String::new());
+    let selected_project = RwSignal::new(String::new());
+    let task_title = RwSignal::new(String::new());
+    let notice = RwSignal::new(String::new());
+    load_tenant_portal(dashboard, error);
+
+    let create_client = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        let body = serde_json::to_string(&CreateTenantClientRequest {
+            name: client_name.get(),
+            owner_email: client_email.get(),
+            password: client_password.get(),
+        }).unwrap();
+        let token = csrf.get();
+        spawn_local(async move {
+            match api::<TenantEntry>("POST", "/api/tenant/clients", Some(&body), Some(&token)).await {
+                Ok(_) => {
+                    client_name.set(String::new());
+                    client_email.set(String::new());
+                    client_password.set(String::new());
+                    notice.set("Client account created.".to_owned());
+                    load_tenant_portal(dashboard, error);
+                }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    let create_project = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        let body = serde_json::to_string(&CreateTenantProjectRequest { name: project_name.get() }).unwrap();
+        let token = csrf.get();
+        spawn_local(async move {
+            match api::<DevelopmentProjectEntry>("POST", "/api/tenant/projects", Some(&body), Some(&token)).await {
+                Ok((_, project)) => {
+                    project_name.set(String::new());
+                    selected_project.set(project.id);
+                    notice.set("Project created.".to_owned());
+                    load_tenant_portal(dashboard, error);
+                }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    let create_task = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        let body = serde_json::to_string(&CreateTenantTaskRequest {
+            project_id: selected_project.get(),
+            title: task_title.get(),
+            description: None,
+        }).unwrap();
+        let token = csrf.get();
+        spawn_local(async move {
+            match api::<DevelopmentTaskEntry>("POST", "/api/tenant/tasks", Some(&body), Some(&token)).await {
+                Ok(_) => {
+                    task_title.set(String::new());
+                    notice.set("Task queued for AYRA.".to_owned());
+                    load_tenant_portal(dashboard, error);
+                }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+
+    view! {
+        <main class="dashboard-content">
+            <div class="page">
+                <div class="page-heading">
+                    <div>
+                        <span class="eyebrow">"TENANT WORKSPACE"</span>
+                        <h2>{move || dashboard.get().map(|value| value.tenant.name).unwrap_or_else(|| "Loading tenant…".to_owned())}</h2>
+                        <p>{format!("Signed in as {} · {}", actor.email, actor.role)}</p>
+                    </div>
+                </div>
+                <p class="dashboard-error" role="alert">{move || error.get()}</p>
+                <p class="dev-notice" role="status">{move || notice.get()}</p>
+                <Show when=move || dashboard.get().is_some() fallback=|| ()>
+                    <div class="content-grid">
+                        <article class="panel-card">
+                            <h3>"Tenant overview"</h3>
+                            {move || dashboard.get().map(|value| view! {
+                                <div class="record-row"><strong>"Tenant type"</strong><span>{value.tenant.tenant_type.clone()}</span></div>
+                                <div class="record-row"><strong>"Status"</strong><span>{value.tenant.status.clone()}</span></div>
+                                <div class="record-row"><strong>"Client accounts"</strong><span>{value.children.len()}</span></div>
+                                <div class="record-row"><strong>"Projects"</strong><span>{value.projects.len()}</span></div>
+                                <div class="record-row"><strong>"Tasks"</strong><span>{value.tasks.len()}</span></div>
+                            })}
+                        </article>
+                        <article class="panel-card">
+                            <h3>"Create project"</h3>
+                            <form class="stack-form" on:submit=create_project>
+                                <label><span>"Project name"</span><input prop:value=move || project_name.get() on:input=move |event| project_name.set(event_target_value(&event)) required/></label>
+                                <button class="primary-button">"Create project"</button>
+                            </form>
+                            <Show when=move || dashboard.get().as_ref().is_some_and(|value| value.tenant.tenant_type != "client") fallback=|| ()>
+                                <h3>"Create client account"</h3>
+                                <form class="stack-form" on:submit=create_client>
+                                    <label><span>"Client name"</span><input prop:value=move || client_name.get() on:input=move |event| client_name.set(event_target_value(&event)) required/></label>
+                                    <label><span>"Owner email"</span><input type="email" prop:value=move || client_email.get() on:input=move |event| client_email.set(event_target_value(&event)) required/></label>
+                                    <label><span>"Temporary password (12+ characters)"</span><input type="password" minlength="12" prop:value=move || client_password.get() on:input=move |event| client_password.set(event_target_value(&event)) required/></label>
+                                    <button class="primary-button">"Create client"</button>
+                                </form>
+                            </Show>
+                        </article>
+                    </div>
+                    <article class="panel-card">
+                        <h3>"Queue AYRA task"</h3>
+                        <form class="stack-form" on:submit=create_task>
+                            <label><span>"Project"</span>
+                                <select prop:value=move || selected_project.get() on:change=move |event| selected_project.set(event_target_value(&event)) required>
+                                    <option value="">"Select project"</option>
+                                    {move || dashboard.get().into_iter().flat_map(|value| value.projects).map(|project| view! {
+                                        <option value={project.id.clone()}>{project.name}</option>
+                                    }).collect_view()}
+                                </select>
+                            </label>
+                            <label><span>"Task"</span><input prop:value=move || task_title.get() on:input=move |event| task_title.set(event_target_value(&event)) required/></label>
+                            <button class="primary-button">"Queue task"</button>
+                        </form>
+                    </article>
+                    <div class="content-grid">
+                        <article class="panel-card">
+                            <h3>"Projects"</h3>
+                            {move || dashboard.get().map(|value| value.projects.into_iter().map(|project| view! {
+                                <div class="record-row"><strong>{project.name}</strong><span>{project.status}</span></div>
+                            }).collect_view())}
+                        </article>
+                        <article class="panel-card">
+                            <h3>"Client accounts"</h3>
+                            {move || dashboard.get().map(|value| value.children.into_iter().map(|tenant| view! {
+                                <div class="record-row"><strong>{tenant.name}</strong><span>{tenant.status}</span><small>{tenant.owner_email}</small></div>
+                            }).collect_view())}
+                        </article>
+                    </div>
+                    <article class="panel-card">
+                        <h3>"Recent task activity"</h3>
+                        {move || dashboard.get().map(|value| value.tasks.into_iter().map(|task| {
+                            let status_class = task_status_class(&task.status).to_owned();
+                            view! {
+                                <div class="record-row">
+                                    <strong>{task.title}</strong>
+                                    <span class={format!("task-status-badge {status_class}")}>{task.status}</span>
+                                    <small>{format!("{} · retries {}", task.project_name, task.retries)}</small>
+                                    {task.note.map(|note| view! { <small>{note}</small> })}
+                                </div>
+                            }
+                        }).collect_view())}
+                    </article>
+                </Show>
+            </div>
+        </main>
+    }
+}
+
+fn load_factory(
+    overview: RwSignal<Option<FactoryOverviewResponse>>,
+    projects: RwSignal<Vec<DevelopmentProjectEntry>>,
+    error: RwSignal<String>,
+) {
+    spawn_local(async move {
+        let result = api::<FactoryOverviewResponse>("GET", "/api/factory/overview", None, None).await;
+        match result {
+            Ok((_, value)) => {
+                overview.set(Some(value));
+                match api::<Vec<DevelopmentProjectEntry>>("GET", "/api/development/projects", None, None).await {
+                    Ok((_, value)) => projects.set(value),
+                    Err(message) => error.set(message),
+                }
+            }
+            Err(message) => error.set(message),
+        }
+    });
+}
+
+#[component]
+fn FactoryPage(csrf: RwSignal<String>) -> impl IntoView {
+    let overview = RwSignal::new(None::<FactoryOverviewResponse>);
+    let projects = RwSignal::new(Vec::<DevelopmentProjectEntry>::new());
+    let selected_project = RwSignal::new(String::new());
+    let title = RwSignal::new(String::new());
+    let error = RwSignal::new(String::new());
+    let notice = RwSignal::new(String::new());
+    load_factory(overview, projects, error);
+    let queue_task = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        let project_id = selected_project.get();
+        let body = serde_json::to_string(&CreateDevelopmentTaskRequest { title: title.get(), description: None }).unwrap();
+        let token = csrf.get();
+        spawn_local(async move {
+            let url = format!("/api/development/projects/{project_id}/tasks");
+            match api::<DevelopmentTaskEntry>("POST", &url, Some(&body), Some(&token)).await {
+                Ok(_) => {
+                    title.set(String::new());
+                    notice.set("Task queued for the AYRA worker.".to_owned());
+                    load_factory(overview, projects, error);
+                }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    view! {
+        <div class="page">
+            <div class="page-heading"><div><span class="eyebrow">"TASK RUNNER"</span><h2>"Factory"</h2><p>"Live queue and task execution. Tasks use AYRA's Ollama-only runner."</p></div></div>
+            <p class="dashboard-error" role="alert">{move || error.get()}</p>
+            <p class="dev-notice" role="status">{move || notice.get()}</p>
+            <button type="button" class="secondary-button" on:click=move |_|load_factory(overview, projects, error)>"Refresh queue"</button>
+            {move || overview.get().map(|value| view! {
+                <div class="content-grid">
+                    <article class="panel-card"><h3>"Queued"</h3><strong>{value.queued}</strong></article>
+                    <article class="panel-card"><h3>"Running"</h3><strong>{value.running}</strong></article>
+                    <article class="panel-card"><h3>"Completed"</h3><strong>{value.completed}</strong></article>
+                    <article class="panel-card"><h3>"Failed"</h3><strong>{value.failed}</strong></article>
+                </div>
+                <article class="panel-card">
+                    <h3>"Queue task"</h3>
+                    <form class="stack-form" on:submit=queue_task>
+                        <label><span>"Project"</span>
+                            <select prop:value=move || selected_project.get() on:change=move |event|selected_project.set(event_target_value(&event)) required>
+                                <option value="">"Select project"</option>
+                                {move || projects.get().into_iter().map(|project| view! {
+                                    <option value={project.id.clone()}>{project.name}</option>
+                                }).collect_view()}
+                            </select>
+                        </label>
+                        <label><span>"Task title"</span><input prop:value=move || title.get() on:input=move |event|title.set(event_target_value(&event)) required/></label>
+                        <button class="primary-button">"Queue task"</button>
+                    </form>
+                </article>
+                <article class="panel-card">
+                    <h3>"Recent runs"</h3>
+                    {value.recent_tasks.into_iter().map(|task| {
+                        let status_class = task_status_class(&task.status).to_owned();
+                        view! {
+                            <div class="record-row">
+                                <strong>{task.title}</strong>
+                                <span class={format!("task-status-badge {status_class}")}>{task.status}</span>
+                                <small>{format!("{} · retries {}", task.project_name, task.retries)}</small>
+                                {task.note.map(|note| view! { <small>{note}</small> })}
+                            </div>
+                        }
+                    }).collect_view()}
+                </article>
+            })}
+        </div>
+    }
+}
+
+#[component]
+fn BrowserAiPage() -> impl IntoView {
+    let status = RwSignal::new(None::<BrowserRuntimeStatus>);
+    let error = RwSignal::new(String::new());
+    let refresh = move || {
+        spawn_local(async move {
+            match api::<BrowserRuntimeStatus>("GET", "/api/modules/browser", None, None).await {
+                Ok((_, value)) => status.set(Some(value)),
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    refresh();
+    view! {
+        <div class="page">
+            <div class="page-heading"><div><span class="eyebrow">"READ-ONLY STATUS"</span><h2>"Browser AI"</h2><p>"Browser operations stay disabled until a browser runtime is configured."</p></div></div>
+            <p class="dashboard-error" role="alert">{move || error.get()}</p>
+            {move || status.get().map(|value| view! {
+                <article class="panel-card">
+                    <div class="record-row"><strong>"Runtime configured"</strong><span>{if value.configured {"Yes"} else {"No"}}</span></div>
+                    <div class="record-row"><strong>"Active sessions"</strong><span>{value.active_sessions.map(|count| count.to_string()).unwrap_or_else(|| "Unknown".to_owned())}</span></div>
+                    <p>{value.note}</p>
+                </article>
+            })}
+            <button type="button" class="secondary-button" on:click=move |_|refresh()>"Refresh status"</button>
+        </div>
+    }
+}
+
+#[component]
+fn GitPage() -> impl IntoView {
+    let status = RwSignal::new(None::<GitReadStatus>);
+    let error = RwSignal::new(String::new());
+    let refresh = move || {
+        spawn_local(async move {
+            match api::<GitReadStatus>("GET", "/api/modules/git", None, None).await {
+                Ok((_, value)) => status.set(Some(value)),
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    refresh();
+    view! {
+        <div class="page">
+            <div class="page-heading"><div><span class="eyebrow">"READ-ONLY STATUS"</span><h2>"Git"</h2><p>"Repository state and recent commits; write operations are disabled."</p></div></div>
+            <p class="dashboard-error" role="alert">{move || error.get()}</p>
+            {move || status.get().map(|value| view! {
+                <article class="panel-card">
+                    <div class="record-row"><strong>"Repository"</strong><span>{if value.available {"Available"} else {"Unavailable"}}</span></div>
+                    <div class="record-row"><strong>"Branch"</strong><span>{value.branch.unwrap_or_else(|| "unknown".to_owned())}</span></div>
+                    <div class="record-row"><strong>"HEAD"</strong><span>{value.head.unwrap_or_else(|| "unknown".to_owned())}</span></div>
+                    <p>{value.note}</p>
+                    <h3>"Changed files"</h3>
+                    {if value.changed_files.is_empty() {view! { <p>"No modified or untracked paths."</p> }.into_any()} else {value.changed_files.into_iter().map(|path| view! { <div class="record-row"><code>{path}</code></div> }).collect_view().into_any()}}
+                    <h3>"Recent commits"</h3>
+                    {value.recent_commits.into_iter().map(|commit| view! { <div class="record-row"><code>{commit}</code></div> }).collect_view()}
+                </article>
+            })}
+            <button type="button" class="secondary-button" on:click=move |_|refresh()>"Refresh status"</button>
+        </div>
+    }
+}
+
+#[component]
+fn DeployPage() -> impl IntoView {
+    let status = RwSignal::new(None::<DeployReadStatus>);
+    let error = RwSignal::new(String::new());
+    let refresh = move || {
+        spawn_local(async move {
+            match api::<DeployReadStatus>("GET", "/api/modules/deploy", None, None).await {
+                Ok((_, value)) => status.set(Some(value)),
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    refresh();
+    view! {
+        <div class="page">
+            <div class="page-heading"><div><span class="eyebrow">"READ-ONLY MONITOR"</span><h2>"Deploy & Monitor"</h2><p>"Live systemd service state and recent logs; deploy actions are disabled."</p></div></div>
+            <p class="dashboard-error" role="alert">{move || error.get()}</p>
+            {move || status.get().map(|value| view! {
+                <article class="panel-card">
+                    <div class="record-row"><strong>"Service"</strong><span>"ayraai-backend"</span></div>
+                    <div class="record-row"><strong>"State"</strong><span>{format!("{} / {}", value.service_state, value.sub_state)}</span></div>
+                    <div class="record-row"><strong>"Started"</strong><span>{value.started_at}</span></div>
+                    <p>{value.note}</p>
+                    <h3>"Recent logs"</h3>
+                    {value.recent_logs.into_iter().map(|line| view! { <div class="record-row"><code>{line}</code></div> }).collect_view()}
+                </article>
+            })}
+            <button type="button" class="secondary-button" on:click=move |_|refresh()>"Refresh status"</button>
+        </div>
+    }
+}
+
 #[component]
 fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{
     let path=route();
@@ -1266,6 +1765,9 @@ fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{
     let active_panel_tool=RwSignal::new(String::new());
     let language=RwSignal::new(web_sys::window().and_then(|w|w.local_storage().ok().flatten()).and_then(|s|s.get_item("ayra_language").ok().flatten()).unwrap_or_else(||"auto".to_owned()));
     let panel_status=RwSignal::new("Idle".to_owned());
+    if matches!(role.as_str(), "reseller" | "franchise" | "client") {
+        return view! { <TenantPortal csrf actor/> }.into_any();
+    }
     let allowed=role=="super_admin" || (role=="boss" && path=="/boss");
     if !allowed { return view!{<main class="auth-page"><section class="auth-card"><span class="eyebrow">"403 FORBIDDEN"</span><h1>"Access denied"</h1><p>"Your role does not have access to this route."</p></section></main>}.into_any(); }
     if path=="/development" { return view!{<DevelopmentPage csrf/>}.into_any(); }
@@ -1281,6 +1783,10 @@ fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{
                     "/boss"=>view!{<BossPage csrf/>}.into_any(),
                     "/ceo"=>view!{<CeoPage csrf/>}.into_any(),
                     "/super-admin/tenants"=>view!{<TenantsPage csrf/>}.into_any(),
+                    "/factory"=>view!{<FactoryPage csrf/>}.into_any(),
+                    "/browser-ai"=>view!{<BrowserAiPage/>}.into_any(),
+                    "/git"=>view!{<GitPage/>}.into_any(),
+                    "/deploy"=>view!{<DeployPage/>}.into_any(),
                     _=>view!{<Placeholder path=path.clone()/>}.into_any()
                 }}</main>
             </section>

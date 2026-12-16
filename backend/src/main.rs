@@ -6,6 +6,8 @@ mod development;
 mod ayra;
 mod agent;
 mod panel;
+mod portals;
+mod operations;
 mod state;
 mod task_runner;
 

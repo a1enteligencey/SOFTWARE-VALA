@@ -31,6 +31,14 @@ Last live verification: 2026-12-16.
 - Never print, copy, or commit its contents.
 - The authenticated Super Admin page was open in the shared browser.
 
+## Tenant portals and operations modules
+
+- Reseller/franchise/client dashboards and tenant-scoped project/task APIs are deployed. `tenants.parent_id` and `projects.tenant_id` are additive migrations; the live SQLite database integrity check returned `ok`.
+- Super Admin user provisioning now rejects an email already assigned to a Super Admin. Tenant IDs are visible in the tenant list for explicit account assignment.
+- Live identity check: one reseller tenant and one client-role user are present, with the client user attached directly to that reseller tenant. The portal correctly denies that role/type mismatch. The reseller tenant owner email is already a Super Admin identity, so a separate tenant-login email and explicit tenant ID are required. No account password or membership was changed during this deployment.
+- Factory uses the real task queue. Browser AI remains status-only because no browser runtime is configured. Git is read-only. Deploy reports systemd state; the backend service account cannot read journal logs, and the UI surfaces that permission error.
+- Latest phase-25 rollback set: `/var/www/ayraai.phase25.20261216T233500Z.bak.tar.gz`, `/opt/ayraai/bin/ayraai-backend.phase25.20261216T233500Z.bak`, and `/var/lib/ayraai/ayraai.db.phase25.20261216T233500Z.bak`; the database backup passed `PRAGMA integrity_check`.
+
 ## Kaggle
 
 - Kaggle was signed in in the shared browser at verification time.
