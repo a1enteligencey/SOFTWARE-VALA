@@ -425,12 +425,94 @@ fn StatusCard(title: &'static str, entry: impl Fn() -> Option<CeoRegistryEntry> 
 #[component] fn TenantsPage(csrf:RwSignal<String>)->impl IntoView{let tenants=RwSignal::new(Vec::<TenantEntry>::new());let users=RwSignal::new(Vec::<UserEntry>::new());let error=RwSignal::new(String::new());let name=RwSignal::new(String::new());let owner=RwSignal::new(String::new());let kind=RwSignal::new("reseller".to_owned());let email=RwSignal::new(String::new());let password=RwSignal::new(String::new());let role=RwSignal::new("reseller".to_owned());let tenant_id=RwSignal::new(String::new());let load=move||{spawn_local(async move{if let Ok((_,v))=api::<Vec<TenantEntry>>("GET","/api/super-admin/tenants",None,None).await{tenants.set(v)}if let Ok((_,v))=api::<Vec<UserEntry>>("GET","/api/super-admin/users",None,None).await{users.set(v)}})};load();let create_tenant=move|ev:leptos::ev::SubmitEvent|{ev.prevent_default();let body=serde_json::to_string(&CreateTenantRequest{name:name.get(),tenant_type:kind.get(),owner_email:owner.get()}).unwrap();let token=csrf.get();spawn_local(async move{match api::<serde_json::Value>("POST","/api/super-admin/tenants",Some(&body),Some(&token)).await{Ok(_)=>{name.set(String::new());owner.set(String::new());load();},Err(m)=>error.set(m)}})};let create_user=move|ev:leptos::ev::SubmitEvent|{ev.prevent_default();let body=serde_json::to_string(&CreateUserRequest{email:email.get(),password:password.get(),role:role.get(),tenant_id:if tenant_id.get().is_empty(){None}else{Some(tenant_id.get())}}).unwrap();let token=csrf.get();spawn_local(async move{match api::<serde_json::Value>("POST","/api/super-admin/users",Some(&body),Some(&token)).await{Ok(_)=>{email.set(String::new());password.set(String::new());load();},Err(m)=>error.set(m)}})};view!{<div class="page"><div class="page-heading"><div><span class="eyebrow">"FOUNDATION"</span><h2>"Tenants & Roles"</h2><p>"Create real tenant and role records; passwords are hashed."</p></div></div><div class="content-grid"><article class="panel-card"><h3>"Create tenant"</h3><form class="stack-form" on:submit=create_tenant><label><span>"Tenant name"</span><input prop:value=move||name.get() on:input=move|ev|name.set(event_target_value(&ev)) required/></label><label><span>"Owner email"</span><input type="email" prop:value=move||owner.get() on:input=move|ev|owner.set(event_target_value(&ev)) required/></label><label><span>"Type"</span><select prop:value=move||kind.get() on:change=move|ev|kind.set(event_target_value(&ev))><option value="reseller">"Reseller"</option><option value="franchise">"Franchise"</option><option value="client">"Client"</option></select></label><button class="primary-button">"Create tenant"</button></form></article><article class="panel-card"><h3>"Create user"</h3><form class="stack-form" on:submit=create_user><label><span>"Email"</span><input type="email" prop:value=move||email.get() on:input=move|ev|email.set(event_target_value(&ev)) required/></label><label><span>"Password"</span><input type="password" prop:value=move||password.get() on:input=move|ev|password.set(event_target_value(&ev)) required/></label><label><span>"Role"</span><select prop:value=move||role.get() on:change=move|ev|role.set(event_target_value(&ev))><option value="reseller">"Reseller"</option><option value="franchise">"Franchise"</option><option value="client">"Client"</option><option value="boss">"Boss"</option></select></label><label><span>"Tenant ID (optional)"</span><input prop:value=move||tenant_id.get() on:input=move|ev|tenant_id.set(event_target_value(&ev))/></label><button class="primary-button">"Create user"</button></form></article></div><p class="dashboard-error">{move||error.get()}</p><div class="content-grid"><article class="panel-card"><h3>"Tenants"</h3>{move||if tenants.get().is_empty(){view!{<EmptyState title="No tenants"/>}.into_any()}else{tenants.get().into_iter().map(|t|view!{<div class="record-row"><strong>{t.name}</strong><span>{t.tenant_type}</span><small>{t.owner_email}</small></div>}).collect_view().into_any()}}</article><article class="panel-card"><h3>"Users"</h3>{move||if users.get().is_empty(){view!{<EmptyState title="No users"/>}.into_any()}else{users.get().into_iter().map(|u|view!{<div class="record-row"><strong>{u.email}</strong><span>{u.role}</span><small>{u.status}</small></div>}).collect_view().into_any()}}</article></div></div>}}
 
 #[component]
-fn AyraAvatarVideo(class: &'static str, state: RwSignal<String>, mouth_pulse: RwSignal<bool>) -> impl IntoView {
+fn AyraAvatarVideo(
+    class: &'static str,
+    state: RwSignal<String>,
+    mouth_pulse: RwSignal<bool>,
+    #[prop(optional)] motion_enabled: bool,
+    #[prop(optional)] notice: Option<RwSignal<String>>,
+) -> impl IntoView {
+    let motion_video = NodeRef::<leptos::html::Video>::new();
+    let motion_playing = RwSignal::new(false);
+    let motion_video_ref = motion_video;
+    let motion_state = state;
+    let motion_playing_state = motion_playing;
+    let motion_notice = notice;
+
+    Effect::new(move |_| {
+        if !motion_enabled {
+            return;
+        }
+
+        let is_speaking = motion_state.get().eq_ignore_ascii_case("speaking");
+        let Some(video) = motion_video_ref.get() else {
+            return;
+        };
+
+        if !is_speaking {
+            pause_avatar_motion_video(&video, motion_notice);
+            if video.ready_state() > 0 {
+                video.set_current_time(0.0);
+            }
+            motion_playing_state.set(false);
+            return;
+        }
+
+        let reduced_motion = web_sys::window()
+            .and_then(|window| window.match_media("(prefers-reduced-motion: reduce)").ok().flatten())
+            .is_some_and(|preference| preference.matches());
+        if reduced_motion {
+            pause_avatar_motion_video(&video, motion_notice);
+            motion_playing_state.set(false);
+            return;
+        }
+
+        video.set_muted(true);
+        match video.play() {
+            Ok(play_promise) => {
+                let video = video.clone();
+                let state = motion_state;
+                let playing = motion_playing_state;
+                let notice = motion_notice;
+                spawn_local(async move {
+                    if JsFuture::from(play_promise).await.is_ok()
+                        && state.get().eq_ignore_ascii_case("speaking")
+                    {
+                        playing.set(true);
+                    } else {
+                        pause_avatar_motion_video(&video, notice);
+                        if video.ready_state() > 0 {
+                            video.set_current_time(0.0);
+                        }
+                        playing.set(false);
+                        if state.get().eq_ignore_ascii_case("speaking") {
+                            if let Some(notice) = notice {
+                                notice.set(
+                                    "AYRA motion clip could not play; using audio-reactive fallback."
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+            Err(_) => {
+                motion_playing_state.set(false);
+                if let Some(notice) = motion_notice {
+                    notice.set(
+                        "AYRA motion clip could not play; using audio-reactive fallback.".to_owned(),
+                    );
+                }
+            }
+        }
+    });
+
     view! {
         <figure
             class="ayra-avatar-stage"
             data-state=move || state.get().to_ascii_lowercase()
             data-mouth-pulse=move || if mouth_pulse.get() { "true" } else { "false" }
+            data-motion-playing=move || if motion_playing.get() { "true" } else { "false" }
         >
             <div class="ayra-avatar-scene">
                 <video
@@ -442,6 +524,19 @@ fn AyraAvatarVideo(class: &'static str, state: RwSignal<String>, mouth_pulse: Rw
                     data-static-avatar="true"
                     aria-label="AYRA avatar portrait"
                 ></video>
+                <Show when=move || motion_enabled fallback=|| ()>
+                    <video
+                        class="ayra-avatar-motion-video"
+                        node_ref=motion_video
+                        src="/ayra-demo.mp4"
+                        poster="/ayra-portrait.jpg?v=71c8cef3"
+                        muted=true
+                        loop=true
+                        playsinline=true
+                        preload="none"
+                        aria-label="AYRA speaking animation"
+                    ></video>
+                </Show>
                 <div class="ayra-avatar-face-overlay" aria-hidden="true">
                     <span class="ayra-avatar-eye-lid left"></span>
                     <span class="ayra-avatar-eye-lid right"></span>
@@ -449,6 +544,14 @@ fn AyraAvatarVideo(class: &'static str, state: RwSignal<String>, mouth_pulse: Rw
                 </div>
             </div>
         </figure>
+    }
+}
+
+fn pause_avatar_motion_video(video: &HtmlVideoElement, notice: Option<RwSignal<String>>) {
+    if video.pause().is_err() {
+        if let Some(notice) = notice {
+            notice.set("AYRA motion clip could not be paused.".to_owned());
+        }
     }
 }
 
@@ -1740,9 +1843,10 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
             <aside class="development-sidebar" aria-label="Development navigation"><div class="development-brand"><span class="brand-mark">"DV"</span><div><strong>"SOFTWARE VALA"</strong><span>"Development #3"</span></div></div><nav class="dev-groups">{groups.into_iter().map(|(title,items)|view!{<details class="dev-group"><summary><span>{title}</span><span class="chevron">"⌄"</span></summary><div class="dev-group-items">{items.iter().map(|item|{let label=*item;let open_file_picker=open_file_picker_for_sidebar.clone();view!{<button type="button" on:click=move |_|{if label=="Uploads"{open_file_picker();}else{show_notice("Not implemented yet (next step)");}}>{label}</button>}}).collect_view()}</div></details>}).collect_view()}</nav><div class="dev-sidebar-footer"><a href="/">"← Control Center"</a><span><i class="status-dot success"></i>"Session active"</span></div></aside>
             <main class="development-center" aria-label="Development workspace"><div class="search-strip" aria-label="AYRA search display"><span>"Ask AYRA or enter a website URL..."</span><button type="button" class="icon-button grid-button" title="Browser sessions" aria-label="Open browser sessions" on:click=move |_|browser_open.update(|v|*v=!*v)>"⌗"</button><Show when=move||browser_open.get() fallback=||()><div class="browser-popover" role="dialog" aria-label="Browser sessions"><strong>"Browser sessions (0)"</strong><p>"No active browser session."</p><button type="button" on:click=move |_|browser_open.set(false)>"Close"</button></div></Show></div><div class="status-strip" role="status"><span class="status-dot success"></span><span>{move||format!("AYRA action: {}",ayra_action.get())}</span><small>{move || engine_label.get()}</small></div><section class="browser-grid" aria-label="Browser slots">{(1..=5).map(|index|view!{<article class="browser-slot"><span>{format!("Browser {index}")}</span><small>"Empty"</small></article>}).collect_view()}</section><div class="browser-empty"><strong>"No active browser session."</strong><p>"AYRA's live browser pages will appear here when connected."</p></div><button type="button" class="secondary-button explorer-toggle" on:click=move |_|explorer_open.update(|v|*v=!*v)>"Open repository explorer"</button><Show when=move||explorer_open.get() fallback=||()><section class="explorer-panel"><span class="eyebrow">"PROJECT FILES"</span>{move||if files.get().is_empty(){view!{<p>"No uploaded files yet."</p>}.into_any()}else{files.get().into_iter().map(|file|{let file_for_read=file.clone();view!{<button type="button" class="file-row" on:click=move |_|read_file(file_for_read.clone())><strong>{file.filename.clone()}</strong><span>{format_bytes(file.size_bytes)}</span><small>{file.sha256.chars().take(12).collect::<String>()}</small></button>}}).collect_view().into_any()}}<Show when=move||preview.get().is_some() fallback=||()>{move||preview.get().map(|value|view!{<div class="file-preview"><strong>{value.filename}</strong><small>{format!("{} bytes • {} • {}",value.size_bytes,value.sha256,value.encoding)}</small><pre>{value.preview}</pre></div>})}</Show></section></Show><p class="dev-notice" role="status">{move||notice.get()}</p></main>
             <button type="button" class="mobile-ayra-toggle" aria-label="Open AYRA panel" on:click=move |_| { if let Some(w)=web_sys::window(){ if let Some(d)=w.document(){ if let Some(p)=d.query_selector(".shared-ayra-panel,.ayra-panel").ok().flatten(){ let _=p.class_list().toggle("ayra-open"); } } } }>"AYRA"</button>
-            <aside class="ayra-panel" style="grid-template-rows:minmax(260px,52%) 52px minmax(90px,1fr) 150px !important" aria-label="AYRA panel" on:keydown=move|ev|{if ev.key()=="Escape"{active_tool.set(String::new());}}><Show when=move||!active_tool.get().is_empty() fallback=||()><div class="drawer-scrim" role="presentation" on:click=move |_|active_tool.set(String::new())></div></Show>
+            <aside class="ayra-panel" aria-label="AYRA panel" on:keydown=move|ev|{if ev.key()=="Escape"{active_tool.set(String::new());}}><Show when=move||!active_tool.get().is_empty() fallback=||()><div class="drawer-scrim" role="presentation" on:click=move |_|active_tool.set(String::new())></div></Show>
                 <section class="ayra-panel-top">
-                    <AyraAvatarVideo class="ayra-development-video" state=ayra_state mouth_pulse/>
+                    <AyraAvatarVideo class="ayra-development-video" state=ayra_state mouth_pulse motion_enabled=true notice/>
+                    <span class="ayra-avatar-nameplate" aria-label="AYRA">"AYRA"</span>
                 </section>
                 <section class="ayra-action-row" aria-label="AYRA quick actions">
                     <button type="button" title="Key" class={move||if active_tool.get()=="key"{"ayra-tool-active"}else{""}} on:click=move |_|{active_tool.set("key".to_owned());spawn_local(async move{if let Ok((_,value))=api::<Vec<AyraKeyEntry>>("GET","/api/development/keys",None,None).await{keys.set(value);}else{notice.set("Key vault could not be loaded".to_owned());}});}><span class="quick-action-icon" aria-hidden="true"><AyraActionIcon kind="key"/></span><small>"Key"</small>{move||if key_count.get()>0{view!{<b class="ayra-count-badge">{key_count.get()}</b>}.into_any()}else{view!{}.into_any()}}</button>
