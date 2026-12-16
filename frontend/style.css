@@ -419,7 +419,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--cyan); box-shadow:0
 .topbar-actions { gap:8px; }
 .topbar-actions button { min-width:44px; min-height:44px; display:inline-flex; align-items:center; justify-content:center; color:var(--subtext); }
 .topbar-actions button svg,.ayra-top-actions button svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
-.ayra-top-actions { display:flex; align-items:center; gap:6px; min-width:0; overflow-x:auto; scrollbar-width:thin; }
+.ayra-top-actions { position:relative; z-index:1; display:flex; align-items:center; gap:6px; min-width:0; overflow-x:auto; scrollbar-width:thin; }
 .ayra-top-actions button,.ayra-top-actions select { flex:0 0 auto; min-width:44px; min-height:44px; border-radius:14px; }
 .ayra-top-actions button { display:inline-flex; align-items:center; justify-content:center; }
 .ayra-top-actions button svg { width:26px; height:26px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
