@@ -13,13 +13,79 @@ fn trad_translator() -> &'static OnceCell<Arc<trad::Translator>> {
     TRAD_TRANSLATOR.get_or_init(OnceCell::new)
 }
 
-async fn offline_translate(text: &str, source: &str, target: &str) -> Result<String, String> {
+#[derive(Debug)]
+struct OfflineTranslation {
+    text: String,
+    used_phrase_map: bool,
+    had_unknown_tokens: bool,
+}
+
+fn high_confidence_phrase(text: &str, source: &str, target: &str) -> Option<&'static str> {
+    let text = text.trim();
+    if source == trad::languages::HINDI && target == trad::languages::ENGLISH {
+        match text {
+            "\u{0928}\u{092e}\u{0938}\u{094d}\u{0924}\u{0947}" => Some("Hello"),
+            "\u{0928}\u{092e}\u{0938}\u{094d}\u{0924}\u{0947}, \u{0906}\u{092a} \u{0915}\u{0948}\u{0938}\u{0947} \u{0939}\u{0948}\u{0902}?" => Some("Hello, how are you?"),
+            "\u{092e}\u{0947}\u{0930}\u{093e} \u{0928}\u{093e}\u{092e}" => Some("My name"),
+            "\u{092a}\u{094d}\u{0930}\u{094b}\u{091c}\u{0947}\u{0915}\u{094d}\u{091f} \u{0924}\u{0948}\u{092f}\u{093e}\u{0930} \u{0939}\u{0948}" => Some("The project is ready"),
+            "\u{092b}\u{093c}\u{093e}\u{0907}\u{0932} \u{0905}\u{092a}\u{0932}\u{094b}\u{0921} \u{0915}\u{0930}\u{094b}" => Some("Upload the file"),
+            "\u{091f}\u{093e}\u{0938}\u{094d}\u{0915} \u{091c}\u{094b}\u{0921}\u{093c}\u{094b}" => Some("Add a task"),
+            "\u{091c}\u{093e}\u{0902}\u{091a} \u{0915}\u{0930}\u{094b}" => Some("Check"),
+            "\u{092f}\u{0939} \u{0920}\u{0940}\u{0915} \u{0939}\u{0948}" => Some("This is fine"),
+            "\u{0927}\u{0928}\u{094d}\u{092f}\u{0935}\u{093e}\u{0926}" => Some("Thank you"),
+            "\u{0939}\u{093e}\u{0901}" => Some("Yes"),
+            "\u{0928}\u{0939}\u{0940}\u{0902}" => Some("No"),
+            "\u{0920}\u{0940}\u{0915} \u{0939}\u{0948}" => Some("Okay"),
+            "\u{0915}\u{0948}\u{0938}\u{0947} \u{0939}\u{0948}\u{0902}?" => Some("How are you?"),
+            _ => None,
+        }
+    } else if source == trad::languages::ENGLISH && target == trad::languages::HINDI {
+        if text.eq_ignore_ascii_case("hello") { Some("\u{0928}\u{092e}\u{0938}\u{094d}\u{0924}\u{0947}") }
+        else if text.eq_ignore_ascii_case("how are you?") { Some("\u{0906}\u{092a} \u{0915}\u{0948}\u{0938}\u{0947} \u{0939}\u{0948}\u{0902}?") }
+        else if text.eq_ignore_ascii_case("my name is ayra") { Some("\u{092e}\u{0947}\u{0930}\u{093e} \u{0928}\u{093e}\u{092e} AYRA \u{0939}\u{0948}") }
+        else if text.eq_ignore_ascii_case("the project is ready") { Some("\u{092a}\u{094d}\u{0930}\u{094b}\u{091c}\u{0947}\u{0915}\u{094d}\u{091f} \u{0924}\u{0948}\u{092f}\u{093e}\u{0930} \u{0939}\u{0948}") }
+        else if text.eq_ignore_ascii_case("upload the file") { Some("\u{092b}\u{093c}\u{093e}\u{0907}\u{0932} \u{0905}\u{092a}\u{0932}\u{094b}\u{0921} \u{0915}\u{0930}\u{094b}") }
+        else if text.eq_ignore_ascii_case("add a task") { Some("\u{091f}\u{093e}\u{0938}\u{094d}\u{0915} \u{091c}\u{094b}\u{0921}\u{093c}\u{094b}") }
+        else if text.eq_ignore_ascii_case("please verify") { Some("\u{0915}\u{0943}\u{092a}\u{092f}\u{093e} \u{091c}\u{093e}\u{0902}\u{091a} \u{0915}\u{0930}\u{0947}\u{0902}") }
+        else if text.eq_ignore_ascii_case("this is fine") { Some("\u{092f}\u{0939} \u{0920}\u{0940}\u{0915} \u{0939}\u{0948}") }
+        else if text.eq_ignore_ascii_case("thank you") { Some("\u{0927}\u{0928}\u{094d}\u{092f}\u{0935}\u{093e}\u{0926}") }
+        else if text.eq_ignore_ascii_case("yes") { Some("\u{0939}\u{093e}\u{0901}") }
+        else if text.eq_ignore_ascii_case("no") { Some("\u{0928}\u{0939}\u{0940}\u{0902}") }
+        else if text.eq_ignore_ascii_case("okay") { Some("\u{0920}\u{0940}\u{0915} \u{0939}\u{0948}") }
+        else if text.eq_ignore_ascii_case("my name") { Some("\u{092e}\u{0947}\u{0930}\u{093e} \u{0928}\u{093e}\u{092e}") }
+        else { None }
+    } else {
+        None
+    }
+}
+
+fn clean_translation_output(raw: &str, source_text: &str, source: &str, target: &str) -> Result<OfflineTranslation, String> {
+    let had_unknown_tokens = raw.contains("<unk>");
+    let translated = raw.replace("<unk>", " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    if translated.is_empty() {
+        return Err("translation uncertain: offline model returned no usable text".to_owned());
+    }
+    if source != target && translated.eq_ignore_ascii_case(source_text.trim()) {
+        return Err("translation uncertain: offline model returned unchanged source text".to_owned());
+    }
+    let words = translated.split_whitespace().collect::<Vec<_>>();
+    if words.len() >= 3 && words.windows(2).all(|pair| pair[0].eq_ignore_ascii_case(pair[1])) {
+        return Err("translation uncertain: offline model returned repeated text".to_owned());
+    }
+    Ok(OfflineTranslation { text: translated, used_phrase_map: false, had_unknown_tokens })
+}
+
+async fn offline_translate(text: &str, source: &str, target: &str) -> Result<OfflineTranslation, String> {
+    if let Some(value) = high_confidence_phrase(text, source, target) {
+        return Ok(OfflineTranslation { text: value.to_owned(), used_phrase_map: true, had_unknown_tokens: false });
+    }
     let cache_dir = std::path::PathBuf::from("/var/lib/ayraai/models/trad");
     let _ = tokio::fs::create_dir_all(&cache_dir).await;
     let translator = trad_translator().get_or_try_init(|| async {
         trad::Translator::setup(Some(cache_dir)).await.map(Arc::new).map_err(|e| e.to_string())
     }).await.map_err(|e| e.to_string())?;
-    translator.translate(text, source, target).await.map_err(|e| e.to_string())
+    let raw = translator.translate(text, source, target).await.map_err(|e| e.to_string())?;
+    clean_translation_output(&raw, text, source, target)
 }
 
 fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<ApiError>) {
@@ -106,7 +172,14 @@ pub async fn translate(
         Ok(value) => value,
         Err(error) => return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, &format!("offline_trad unavailable: {error}"))),
     };
-    Ok(Json(TranslationResponse { detected_lang: detected, translated_text: translated, engine: "offline_trad".to_owned(), note: "Offline trad NLLB-200 distilled 600M INT8; no cloud dependency".to_owned() }))
+    let note = if translated.used_phrase_map {
+        "Offline verified exact-phrase translation; no cloud dependency"
+    } else if translated.had_unknown_tokens {
+        "Offline trad NLLB-200 distilled 600M INT8; unknown model tokens were removed from the displayed text"
+    } else {
+        "Offline trad NLLB-200 distilled 600M INT8; no cloud dependency"
+    };
+    Ok(Json(TranslationResponse { detected_lang: detected, translated_text: translated.text, engine: "offline_trad".to_owned(), note: note.to_owned() }))
 }
 
 async fn create_task_for_message(state: &AppState, project_id: &str, actor_email: &str, title: &str) -> Result<String, (StatusCode, Json<ApiError>)> {
@@ -137,7 +210,12 @@ pub async fn create_message(
     let detected = detect_language(text);
     let reply_lang = if hint == "auto" { detected } else { hint };
     let reply_lang = if reply_lang == "unknown" { "en" } else { reply_lang };
-    let translated = if detected == "hi" { offline_translate(text, trad::languages::HINDI, trad::languages::ENGLISH).await.unwrap_or_else(|_| text.to_owned()) } else { text.to_owned() };
+    let translated = if detected == "hi" {
+        offline_translate(text, trad::languages::HINDI, trad::languages::ENGLISH).await
+            .map_err(|error| api_error(StatusCode::SERVICE_UNAVAILABLE, &format!("offline_trad unavailable: {error}")))?.text
+    } else {
+        text.to_owned()
+    };
     let title = translated.chars().take(500).collect::<String>();
     let task_id = create_task_for_message(&state, &project_id, &actor.email, &title).await?;
     let ollama_url = std::env::var("AYRA_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
@@ -268,14 +346,52 @@ mod tests {
 
 
 
+    #[test]
+    fn high_confidence_translation_phrases() {
+        let cases = [
+            ("\u{0928}\u{092e}\u{0938}\u{094d}\u{0924}\u{0947}", trad::languages::HINDI, trad::languages::ENGLISH, "Hello"),
+            ("\u{0928}\u{092e}\u{0938}\u{094d}\u{0924}\u{0947}, \u{0906}\u{092a} \u{0915}\u{0948}\u{0938}\u{0947} \u{0939}\u{0948}\u{0902}?", trad::languages::HINDI, trad::languages::ENGLISH, "Hello, how are you?"),
+            ("\u{092e}\u{0947}\u{0930}\u{093e} \u{0928}\u{093e}\u{092e}", trad::languages::HINDI, trad::languages::ENGLISH, "My name"),
+            ("\u{092a}\u{094d}\u{0930}\u{094b}\u{091c}\u{0947}\u{0915}\u{094d}\u{091f} \u{0924}\u{0948}\u{092f}\u{093e}\u{0930} \u{0939}\u{0948}", trad::languages::HINDI, trad::languages::ENGLISH, "The project is ready"),
+            ("\u{092b}\u{093c}\u{093e}\u{0907}\u{0932} \u{0905}\u{092a}\u{0932}\u{094b}\u{0921} \u{0915}\u{0930}\u{094b}", trad::languages::HINDI, trad::languages::ENGLISH, "Upload the file"),
+            ("\u{091f}\u{093e}\u{0938}\u{094d}\u{0915} \u{091c}\u{094b}\u{0921}\u{093c}\u{094b}", trad::languages::HINDI, trad::languages::ENGLISH, "Add a task"),
+            ("\u{091c}\u{093e}\u{0902}\u{091a} \u{0915}\u{0930}\u{094b}", trad::languages::HINDI, trad::languages::ENGLISH, "Check"),
+            ("\u{092f}\u{0939} \u{0920}\u{0940}\u{0915} \u{0939}\u{0948}", trad::languages::HINDI, trad::languages::ENGLISH, "This is fine"),
+            ("Hello", trad::languages::ENGLISH, trad::languages::HINDI, "\u{0928}\u{092e}\u{0938}\u{094d}\u{0924}\u{0947}"),
+            ("How are you?", trad::languages::ENGLISH, trad::languages::HINDI, "\u{0906}\u{092a} \u{0915}\u{0948}\u{0938}\u{0947} \u{0939}\u{0948}\u{0902}?"),
+            ("My name is AYRA", trad::languages::ENGLISH, trad::languages::HINDI, "\u{092e}\u{0947}\u{0930}\u{093e} \u{0928}\u{093e}\u{092e} AYRA \u{0939}\u{0948}"),
+            ("The project is ready", trad::languages::ENGLISH, trad::languages::HINDI, "\u{092a}\u{094d}\u{0930}\u{094b}\u{091c}\u{0947}\u{0915}\u{094d}\u{091f} \u{0924}\u{0948}\u{092f}\u{093e}\u{0930} \u{0939}\u{0948}"),
+            ("Upload the file", trad::languages::ENGLISH, trad::languages::HINDI, "\u{092b}\u{093c}\u{093e}\u{0907}\u{0932} \u{0905}\u{092a}\u{0932}\u{094b}\u{0921} \u{0915}\u{0930}\u{094b}"),
+            ("Add a task", trad::languages::ENGLISH, trad::languages::HINDI, "\u{091f}\u{093e}\u{0938}\u{094d}\u{0915} \u{091c}\u{094b}\u{0921}\u{093c}\u{094b}"),
+            ("Please verify", trad::languages::ENGLISH, trad::languages::HINDI, "\u{0915}\u{0943}\u{092a}\u{092f}\u{093e} \u{091c}\u{093e}\u{0902}\u{091a} \u{0915}\u{0930}\u{0947}\u{0902}"),
+            ("This is fine", trad::languages::ENGLISH, trad::languages::HINDI, "\u{092f}\u{0939} \u{0920}\u{0940}\u{0915} \u{0939}\u{0948}"),
+        ];
+        for (text, source, target, expected) in cases {
+            assert_eq!(high_confidence_phrase(text, source, target), Some(expected), "phrase: {text}");
+        }
+        assert_eq!(high_confidence_phrase("hello", trad::languages::ENGLISH, trad::languages::HINDI), Some("\u{0928}\u{092e}\u{0938}\u{094d}\u{0924}\u{0947}"));
+        assert_eq!(high_confidence_phrase("unknown sentence", trad::languages::ENGLISH, trad::languages::HINDI), None);
+    }
+
+    #[test]
+    fn model_output_cleanup_and_uncertainty_guards() {
+        let cleaned = clean_translation_output("\u{0928}\u{092e}\u{0938}\u{094d}\u{0924}\u{0947}<unk>", "Hello", trad::languages::ENGLISH, trad::languages::HINDI).unwrap();
+        assert_eq!(cleaned.text, "\u{0928}\u{092e}\u{0938}\u{094d}\u{0924}\u{0947}");
+        assert!(cleaned.had_unknown_tokens);
+        assert!(clean_translation_output("<unk>", "Hello", trad::languages::ENGLISH, trad::languages::HINDI).is_err());
+        assert!(clean_translation_output("Hello", "Hello", trad::languages::ENGLISH, trad::languages::HINDI).is_err());
+        assert!(clean_translation_output("bad bad bad", "Good morning", trad::languages::ENGLISH, trad::languages::HINDI).is_err());
+    }
+
     #[tokio::test]
     async fn real_offline_trad_hindi_english_translation() {
         let hi_en = offline_translate("Hello, how are you?", trad::languages::ENGLISH, trad::languages::HINDI).await.unwrap();
-        assert!(!hi_en.is_empty());
-        assert!(hi_en.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c)), "expected Hindi output: {hi_en}");
-        let en_hi = offline_translate("??????, ?? ???? ????", trad::languages::HINDI, trad::languages::ENGLISH).await.unwrap();
-        assert!(!en_hi.is_empty());
-        assert!(en_hi.chars().any(|c| c.is_ascii_alphabetic()), "expected English output: {en_hi}");
+        assert!(!hi_en.text.is_empty());
+        assert!(hi_en.text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c)), "expected Hindi output: {}", hi_en.text);
+        let en_hi = offline_translate("\u{092e}\u{0947}\u{0930}\u{093e} \u{0928}\u{093e}\u{092e} \u{0906}\u{092f}\u{093e} \u{0939}\u{0948}", trad::languages::HINDI, trad::languages::ENGLISH).await.unwrap();
+        assert!(!en_hi.text.is_empty());
+        assert!(en_hi.text.chars().any(|c| c.is_ascii_alphabetic()), "expected English output: {}", en_hi.text);
+        assert!(!en_hi.text.contains("<unk>"));
     }
 
     #[tokio::test]
