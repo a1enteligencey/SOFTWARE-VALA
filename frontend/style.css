@@ -347,3 +347,19 @@ th { color:var(--muted); font-size:10px; letter-spacing:.08em; text-transform:up
 
 .ayra-panel-command,.shared-ayra-command { height:170px !important; min-height:170px !important; max-height:170px !important; padding:0 !important; margin:0 !important; }
 .ayra-composer-card { height:170px !important; max-height:170px !important; margin:0 8px 0 8px !important; }
+
+
+/* AYRA action activation and natural video treatment */
+.ayra-action-row button.ayra-tool-active { border-color:rgba(34,211,238,.72); background:rgba(34,211,238,.10); color:var(--cyan); box-shadow:0 0 14px rgba(34,211,238,.10); }
+.ayra-action-row button:focus-visible { outline:2px solid var(--cyan); outline-offset:2px; }
+.ayra-inline-tool { position:absolute; z-index:12; left:8px; right:8px; bottom:178px; max-height:220px; overflow:auto; padding:10px; border:1px solid var(--border); border-radius:12px; background:rgba(15,22,38,.96); box-shadow:0 14px 34px rgba(0,0,0,.32); }
+.ayra-inline-tool-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.ayra-inline-tool-head strong { font-size:11px; color:var(--cyan); }
+.ayra-inline-tool-head button { width:44px; height:44px; border:1px solid var(--border); border-radius:10px; background:var(--card); color:var(--text); }
+.ayra-inline-tool p,.ayra-inline-tool small { color:var(--subtext); font-size:11px; line-height:1.5; }
+.ayra-mini-task { display:flex; justify-content:space-between; gap:8px; padding:8px 0; border-top:1px solid rgba(255,255,255,.06); }
+.ayra-mini-task strong { font-size:10px; }
+.ayra-mini-task small { color:var(--success); }
+.ayra-panel-top::after { content:''; position:absolute; z-index:2; inset:0; pointer-events:none; background:linear-gradient(120deg,rgba(255,225,198,.035),transparent 38%,rgba(99,102,241,.025)); }
+.ayra-panel-top .ayra-avatar-video { filter:saturate(.82) contrast(.96) brightness(.92); transform:rotate(-0.35deg) scale(1.012); transform-origin:center center; }
+@media (max-width:899px) { .ayra-action-row button { min-height:44px; } .ayra-inline-tool { bottom:178px; max-height:220px; } }
