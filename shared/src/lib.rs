@@ -70,28 +70,63 @@ pub struct FactoryOverviewResponse {
     pub recent_tasks: Vec<TenantTaskEntry>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FactoryPipelineTaskTemplate { pub title: String, pub description: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FactoryPipelineTemplate { pub name: String, pub description: String, pub tasks: Vec<FactoryPipelineTaskTemplate> }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FactoryPipelineRunRequest { pub project_id: String, pub template_name: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FactoryPipelineRunResponse { pub batch_id: String, pub project_id: String, pub template_name: String, pub task_ids: Vec<String> }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FactoryPipelineRunEntry {
+    pub batch_id: String, pub project_id: String, pub project_name: String, pub template_name: String,
+    pub created_by: String, pub created_at: String, pub total_tasks: i64,
+    pub queued: i64, pub running: i64, pub completed: i64, pub failed: i64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FactoryPipelineOverview {
+    pub templates: Vec<FactoryPipelineTemplate>, pub runs: Vec<FactoryPipelineRunEntry>,
+    pub queued: i64, pub running: i64, pub completed: i64, pub failed: i64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BrowserRuntimeStatus {
     pub configured: bool,
+    pub runtime: String,
+    pub runtime_installed: bool,
     pub active_sessions: Option<i64>,
     pub note: String,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowserAllowlistResponse { pub domains: Vec<String>, pub note: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GitReadStatus {
     pub available: bool,
     pub branch: Option<String>,
     pub head: Option<String>,
     pub changed_files: Vec<String>,
+    pub modified_count: i64,
+    pub untracked_count: i64,
     pub recent_commits: Vec<String>,
     pub note: String,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitLogResponse { pub commits: Vec<String>, pub note: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitDiffResponse { pub path: String, pub diff: String, pub truncated: bool, pub note: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeployReadStatus {
     pub service_state: String,
     pub sub_state: String,
     pub started_at: String,
+    pub last_deploy_at: Option<String>,
+    pub uptime_seconds: Option<i64>,
     pub recent_logs: Vec<String>,
     pub note: String,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeployLogsResponse { pub available: bool, pub lines: Vec<String>, pub note: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RollbackInfoResponse { pub backups: Vec<String>, pub note: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UserEntry { pub id: String, pub email: String, pub role: String, pub tenant_id: Option<String>, pub status: String, pub created_at: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]

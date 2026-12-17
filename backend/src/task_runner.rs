@@ -438,7 +438,7 @@ async fn process_task(
     Ok(())
 }
 
-async fn process_next_task(
+pub(crate) async fn process_next_task(
     state: &AppState,
     client: &Client,
     ollama_url: &str,

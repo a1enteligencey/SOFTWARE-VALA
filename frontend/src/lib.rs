@@ -1590,15 +1590,37 @@ fn load_factory(
     });
 }
 
+fn load_factory_pipelines(
+    pipelines: RwSignal<Option<FactoryPipelineOverview>>,
+    error: RwSignal<String>,
+) {
+    spawn_local(async move {
+        match api::<FactoryPipelineOverview>(
+            "GET",
+            "/api/development/factory/pipelines",
+            None,
+            None,
+        )
+        .await
+        {
+            Ok((_, value)) => pipelines.set(Some(value)),
+            Err(message) => error.set(message),
+        }
+    });
+}
+
 #[component]
 fn FactoryPage(csrf: RwSignal<String>) -> impl IntoView {
     let overview = RwSignal::new(None::<FactoryOverviewResponse>);
+    let pipelines = RwSignal::new(None::<FactoryPipelineOverview>);
     let projects = RwSignal::new(Vec::<DevelopmentProjectEntry>::new());
     let selected_project = RwSignal::new(String::new());
+    let selected_template = RwSignal::new("hello_pipeline".to_owned());
     let title = RwSignal::new(String::new());
     let error = RwSignal::new(String::new());
     let notice = RwSignal::new(String::new());
     load_factory(overview, projects, error);
+    load_factory_pipelines(pipelines, error);
     let queue_task = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
         let project_id = selected_project.get();
@@ -1616,12 +1638,44 @@ fn FactoryPage(csrf: RwSignal<String>) -> impl IntoView {
             }
         });
     };
+    let run_pipeline = move |_| {
+        let body = serde_json::to_string(&FactoryPipelineRunRequest {
+            project_id: selected_project.get(),
+            template_name: selected_template.get(),
+        })
+        .unwrap();
+        let token = csrf.get();
+        spawn_local(async move {
+            match api::<FactoryPipelineRunResponse>(
+                "POST",
+                "/api/development/factory/pipelines",
+                Some(&body),
+                Some(&token),
+            )
+            .await
+            {
+                Ok((_, result)) => {
+                    notice.set(format!(
+                        "Pipeline queued: {} ({} tasks).",
+                        result.template_name,
+                        result.task_ids.len()
+                    ));
+                    load_factory(overview, projects, error);
+                    load_factory_pipelines(pipelines, error);
+                }
+                Err(message) => error.set(message),
+            }
+        });
+    };
     view! {
         <div class="page">
             <div class="page-heading"><div><span class="eyebrow">"TASK RUNNER"</span><h2>"Factory"</h2><p>"Live queue and task execution. Tasks use AYRA's Ollama-only runner."</p></div></div>
             <p class="dashboard-error" role="alert">{move || error.get()}</p>
             <p class="dev-notice" role="status">{move || notice.get()}</p>
-            <button type="button" class="secondary-button" on:click=move |_|load_factory(overview, projects, error)>"Refresh queue"</button>
+            <button type="button" class="secondary-button" on:click=move |_|{
+                load_factory(overview, projects, error);
+                load_factory_pipelines(pipelines, error);
+            }>"Refresh queue"</button>
             {move || overview.get().map(|value| view! {
                 <div class="content-grid">
                     <article class="panel-card"><h3>"Queued"</h3><strong>{value.queued}</strong></article>
@@ -1630,7 +1684,7 @@ fn FactoryPage(csrf: RwSignal<String>) -> impl IntoView {
                     <article class="panel-card"><h3>"Failed"</h3><strong>{value.failed}</strong></article>
                 </div>
                 <article class="panel-card">
-                    <h3>"Queue task"</h3>
+                    <h3>"Queue a task"</h3>
                     <form class="stack-form" on:submit=queue_task>
                         <label><span>"Project"</span>
                             <select prop:value=move || selected_project.get() on:change=move |event|selected_project.set(event_target_value(&event)) required>
@@ -1643,6 +1697,43 @@ fn FactoryPage(csrf: RwSignal<String>) -> impl IntoView {
                         <label><span>"Task title"</span><input prop:value=move || title.get() on:input=move |event|title.set(event_target_value(&event)) required/></label>
                         <button class="primary-button">"Queue task"</button>
                     </form>
+                </article>
+                <article class="panel-card">
+                    <h3>"Run pipeline"</h3>
+                    <div class="stack-form">
+                        <label><span>"Project"</span>
+                            <select prop:value=move || selected_project.get() on:change=move |event|selected_project.set(event_target_value(&event))>
+                                <option value="">"Select project"</option>
+                                {move || projects.get().into_iter().map(|project| view! {
+                                    <option value={project.id.clone()}>{project.name}</option>
+                                }).collect_view()}
+                            </select>
+                        </label>
+                        <label><span>"Template"</span>
+                            <select prop:value=move || selected_template.get() on:change=move |event|selected_template.set(event_target_value(&event))>
+                                {move || pipelines.get().map(|value| value.templates.into_iter().map(|template| view! {
+                                    <option value={template.name.clone()}>{format!("{} — {}", template.name, template.description)}</option>
+                                }).collect_view())}
+                            </select>
+                        </label>
+                        <button type="button" class="primary-button" disabled=move || selected_project.get().is_empty() on:click=run_pipeline>"Run safe pipeline"</button>
+                    </div>
+                </article>
+                <article class="panel-card">
+                    <h3>"Pipeline runs"</h3>
+                    {move || pipelines.get().map(|value| {
+                        if value.runs.is_empty() {
+                            view! { <p>"No pipeline runs yet."</p> }.into_any()
+                        } else {
+                            value.runs.into_iter().map(|run| view! {
+                                <div class="record-row">
+                                    <strong>{format!("{} · {}", run.template_name, run.project_name)}</strong>
+                                    <span class="task-status-badge">{format!("{} queued · {} running · {} completed · {} failed", run.queued, run.running, run.completed, run.failed)}</span>
+                                    <small>{format!("Batch {} · {} tasks · {}", run.batch_id, run.total_tasks, run.created_at)}</small>
+                                </div>
+                            }).collect_view().into_any()
+                        }
+                    })}
                 </article>
                 <article class="panel-card">
                     <h3>"Recent runs"</h3>
@@ -1666,11 +1757,23 @@ fn FactoryPage(csrf: RwSignal<String>) -> impl IntoView {
 #[component]
 fn BrowserAiPage() -> impl IntoView {
     let status = RwSignal::new(None::<BrowserRuntimeStatus>);
+    let allowlist = RwSignal::new(None::<BrowserAllowlistResponse>);
     let error = RwSignal::new(String::new());
     let refresh = move || {
         spawn_local(async move {
-            match api::<BrowserRuntimeStatus>("GET", "/api/modules/browser", None, None).await {
+            match api::<BrowserRuntimeStatus>("GET", "/api/development/browser/status", None, None).await {
                 Ok((_, value)) => status.set(Some(value)),
+                Err(message) => error.set(message),
+            }
+            match api::<BrowserAllowlistResponse>(
+                "GET",
+                "/api/development/browser/allowlist",
+                None,
+                None,
+            )
+            .await
+            {
+                Ok((_, value)) => allowlist.set(Some(value)),
                 Err(message) => error.set(message),
             }
         });
@@ -1682,8 +1785,17 @@ fn BrowserAiPage() -> impl IntoView {
             <p class="dashboard-error" role="alert">{move || error.get()}</p>
             {move || status.get().map(|value| view! {
                 <article class="panel-card">
+                    <div class="record-row"><strong>"Runtime"</strong><span>{value.runtime}</span></div>
+                    <div class="record-row"><strong>"Chromium installed"</strong><span>{if value.runtime_installed {"Yes"} else {"No"}}</span></div>
                     <div class="record-row"><strong>"Runtime configured"</strong><span>{if value.configured {"Yes"} else {"No"}}</span></div>
                     <div class="record-row"><strong>"Active sessions"</strong><span>{value.active_sessions.map(|count| count.to_string()).unwrap_or_else(|| "Unknown".to_owned())}</span></div>
+                    <p>{value.note}</p>
+                </article>
+            })}
+            {move || allowlist.get().map(|value| view! {
+                <article class="panel-card">
+                    <h3>"Read-only domain allowlist"</h3>
+                    {if value.domains.is_empty() {view! { <p>"No valid exact-match domains configured."</p> }.into_any()} else {value.domains.into_iter().map(|domain| view! { <div class="record-row"><code>{domain}</code></div> }).collect_view().into_any()}}
                     <p>{value.note}</p>
                 </article>
             })}
@@ -1695,10 +1807,11 @@ fn BrowserAiPage() -> impl IntoView {
 #[component]
 fn GitPage() -> impl IntoView {
     let status = RwSignal::new(None::<GitReadStatus>);
+    let diff = RwSignal::new(None::<GitDiffResponse>);
     let error = RwSignal::new(String::new());
     let refresh = move || {
         spawn_local(async move {
-            match api::<GitReadStatus>("GET", "/api/modules/git", None, None).await {
+            match api::<GitReadStatus>("GET", "/api/development/git/status", None, None).await {
                 Ok((_, value)) => status.set(Some(value)),
                 Err(message) => error.set(message),
             }
@@ -1714,9 +1827,36 @@ fn GitPage() -> impl IntoView {
                     <div class="record-row"><strong>"Repository"</strong><span>{if value.available {"Available"} else {"Unavailable"}}</span></div>
                     <div class="record-row"><strong>"Branch"</strong><span>{value.branch.unwrap_or_else(|| "unknown".to_owned())}</span></div>
                     <div class="record-row"><strong>"HEAD"</strong><span>{value.head.unwrap_or_else(|| "unknown".to_owned())}</span></div>
+                    <div class="record-row"><strong>"Modified / untracked"</strong><span>{format!("{} / {}", value.modified_count, value.untracked_count)}</span></div>
                     <p>{value.note}</p>
                     <h3>"Changed files"</h3>
-                    {if value.changed_files.is_empty() {view! { <p>"No modified or untracked paths."</p> }.into_any()} else {value.changed_files.into_iter().map(|path| view! { <div class="record-row"><code>{path}</code></div> }).collect_view().into_any()}}
+                    {if value.changed_files.is_empty() {
+                        view! { <p>"No modified or untracked paths."</p> }.into_any()
+                    } else {
+                        value.changed_files.into_iter().map(|line| {
+                            let path = line.get(3..).unwrap_or(&line).trim().to_owned();
+                            let requested_path = path.clone();
+                            view! {
+                                <button type="button" class="record-row" on:click=move |_| {
+                                    let encoded = js_sys::encode_uri_component(&requested_path).as_string().unwrap_or_default();
+                                    let url = format!("/api/development/git/diff?file={encoded}");
+                                    spawn_local(async move {
+                                        match api::<GitDiffResponse>("GET", &url, None, None).await {
+                                            Ok((_, value)) => diff.set(Some(value)),
+                                            Err(message) => error.set(message),
+                                        }
+                                    });
+                                }><code>{line}</code></button>
+                            }
+                        }).collect_view().into_any()
+                    }}
+                    {move || diff.get().map(|value| view! {
+                        <article class="panel-card">
+                            <h3>{format!("Diff: {}", value.path)}</h3>
+                            <pre>{if value.diff.is_empty() {"No tracked changes for this path.".to_owned()} else {value.diff}}</pre>
+                            <p>{value.note}</p>
+                        </article>
+                    })}
                     <h3>"Recent commits"</h3>
                     {value.recent_commits.into_iter().map(|commit| view! { <div class="record-row"><code>{commit}</code></div> }).collect_view()}
                 </article>
@@ -1729,11 +1869,21 @@ fn GitPage() -> impl IntoView {
 #[component]
 fn DeployPage() -> impl IntoView {
     let status = RwSignal::new(None::<DeployReadStatus>);
+    let logs = RwSignal::new(None::<DeployLogsResponse>);
+    let backups = RwSignal::new(None::<RollbackInfoResponse>);
     let error = RwSignal::new(String::new());
     let refresh = move || {
         spawn_local(async move {
-            match api::<DeployReadStatus>("GET", "/api/modules/deploy", None, None).await {
+            match api::<DeployReadStatus>("GET", "/api/development/deploy/status", None, None).await {
                 Ok((_, value)) => status.set(Some(value)),
+                Err(message) => error.set(message),
+            }
+            match api::<DeployLogsResponse>("GET", "/api/development/deploy/log?lines=50", None, None).await {
+                Ok((_, value)) => logs.set(Some(value)),
+                Err(message) => error.set(message),
+            }
+            match api::<RollbackInfoResponse>("GET", "/api/development/deploy/rollback-info", None, None).await {
+                Ok((_, value)) => backups.set(Some(value)),
                 Err(message) => error.set(message),
             }
         });
@@ -1748,9 +1898,23 @@ fn DeployPage() -> impl IntoView {
                     <div class="record-row"><strong>"Service"</strong><span>"ayraai-backend"</span></div>
                     <div class="record-row"><strong>"State"</strong><span>{format!("{} / {}", value.service_state, value.sub_state)}</span></div>
                     <div class="record-row"><strong>"Started"</strong><span>{value.started_at}</span></div>
+                    <div class="record-row"><strong>"Uptime"</strong><span>{value.uptime_seconds.map(|seconds| format!("{seconds} seconds")).unwrap_or_else(|| "Unknown".to_owned())}</span></div>
+                    <div class="record-row"><strong>"Last deploy marker"</strong><span>{value.last_deploy_at.unwrap_or_else(|| "Unknown (marker not found)".to_owned())}</span></div>
                     <p>{value.note}</p>
+                </article>
+            })}
+            {move || logs.get().map(|value| view! {
+                <article class="panel-card">
                     <h3>"Recent logs"</h3>
-                    {value.recent_logs.into_iter().map(|line| view! { <div class="record-row"><code>{line}</code></div> }).collect_view()}
+                    <p>{value.note}</p>
+                    {value.lines.into_iter().map(|line| view! { <div class="record-row"><code>{line}</code></div> }).collect_view()}
+                </article>
+            })}
+            {move || backups.get().map(|value| view! {
+                <article class="panel-card">
+                    <h3>"Available rollback backups"</h3>
+                    <p>{value.note}</p>
+                    {if value.backups.is_empty() {view! { <p>"No phase backups found in the configured backup directories."</p> }.into_any()} else {value.backups.into_iter().map(|path| view! { <div class="record-row"><code>{path}</code></div> }).collect_view().into_any()}}
                 </article>
             })}
             <button type="button" class="secondary-button" on:click=move |_|refresh()>"Refresh status"</button>

@@ -109,7 +109,18 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     add_column_if_missing(db, "tasks", "result_json", "TEXT").await?;
     add_column_if_missing(db, "tasks", "retries", "INTEGER NOT NULL DEFAULT 0").await?;
     add_column_if_missing(db, "tasks", "next_check_at", "TEXT").await?;
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_tenants_parent ON tenants(parent_id); CREATE INDEX IF NOT EXISTS idx_projects_tenant ON projects(tenant_id);")
+    add_column_if_missing(db, "tasks", "batch_id", "TEXT").await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS factory_runs (
+            batch_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, template_name TEXT NOT NULL,
+            created_by TEXT NOT NULL, created_at TEXT NOT NULL,
+            FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_factory_runs_created ON factory_runs(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_tasks_batch_id ON tasks(batch_id);
+        CREATE INDEX IF NOT EXISTS idx_tenants_parent ON tenants(parent_id);
+        CREATE INDEX IF NOT EXISTS idx_projects_tenant ON projects(tenant_id);",
+    )
         .execute(db).await?;
     sqlx::query(
         "UPDATE users SET tenant_id=( \
