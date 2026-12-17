@@ -101,6 +101,8 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     add_column_if_missing(db, "boss_approvals", "payload_json", "TEXT NOT NULL DEFAULT '{}'").await?;
     add_column_if_missing(db, "boss_approvals", "decision_reason", "TEXT").await?;
     add_column_if_missing(db, "sessions", "actor_kind", "TEXT NOT NULL DEFAULT 'super_admin'").await?;
+    add_column_if_missing(db, "users", "avatar_mime", "TEXT").await?;
+    add_column_if_missing(db, "users", "avatar_data", "BLOB").await?;
     add_column_if_missing(db, "tenants", "parent_id", "TEXT REFERENCES tenants(id) ON DELETE SET NULL").await?;
     add_column_if_missing(db, "projects", "tenant_id", "TEXT REFERENCES tenants(id) ON DELETE SET NULL").await?;
     add_column_if_missing(db, "tasks", "scheduled_for", "TEXT").await?;

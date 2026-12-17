@@ -5,6 +5,7 @@ use axum::{extract::State, http::{HeaderMap, StatusCode}, Json};
 use ayraai_shared::{ApiError, AuthResponse, AuthUser, CsrfResponse, LoginRequest, SetupRequest};
 use chrono::{Duration, Utc};
 use sqlx::Row;
+use std::env::VarError;
 use std::time::{Duration as StdDuration, Instant};
 use uuid::Uuid;
 
@@ -14,6 +15,40 @@ fn error(status: StatusCode, message: &str) -> (StatusCode, Json<ApiError>) { (s
 fn now() -> String { Utc::now().to_rfc3339() }
 fn session_expiry() -> String { (Utc::now() + Duration::hours(8)).to_rfc3339() }
 fn random_token() -> String { Uuid::new_v4().simple().to_string() }
+
+fn cookie_domain_attribute(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    let domain = value.strip_prefix('.').unwrap_or(value);
+    if domain.is_empty()
+        || domain.split('.').any(|label| {
+            label.is_empty()
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label.chars().all(|character| character.is_ascii_alphanumeric() || character == '-')
+        })
+    {
+        return None;
+    }
+    Some(format!("; Domain={value}"))
+}
+
+fn configured_cookie_domain() -> Result<String, ()> {
+    match std::env::var("AYRA_COOKIE_DOMAIN") {
+        Ok(value) => cookie_domain_attribute(Some(&value)).ok_or(()),
+        Err(VarError::NotPresent) => Ok(String::new()),
+        Err(_) => Err(()),
+    }
+}
+
+fn expire_host_cookie<B>(response: &mut axum::http::Response<B>, name: &str, http_only: bool) {
+    let http_only = if http_only { "; HttpOnly" } else { "" };
+    response.headers_mut().append(
+        "set-cookie",
+        format!("{name}=; Path=/; Max-Age=0{http_only}; SameSite=Lax; Secure")
+            .parse()
+            .unwrap(),
+    );
+}
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get("cookie")?.to_str().ok()?.split(';').find_map(|part| {
@@ -60,11 +95,15 @@ async fn audit(
 }
 
 pub async fn csrf_with_cookie(State(_state): State<AppState>, _headers: HeaderMap) -> Result<axum::response::Response, (StatusCode, Json<ApiError>)> {
+    let cookie_domain = configured_cookie_domain().map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "cookie domain configuration invalid"))?;
     let token = random_token();
     let body = serde_json::to_string(&CsrfResponse { csrf_token: token.clone() }).map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "failed to create CSRF token"))?;
     let mut response = axum::response::Response::new(body.into());
     response.headers_mut().insert("content-type", "application/json".parse().unwrap());
-    response.headers_mut().insert("set-cookie", format!("ayra_csrf={}; Path=/; Max-Age=3600; SameSite=Lax; Secure", token).parse().unwrap());
+    if !cookie_domain.is_empty() {
+        expire_host_cookie(&mut response, "ayra_csrf", false);
+    }
+    response.headers_mut().append("set-cookie", format!("ayra_csrf={}; Path=/{cookie_domain}; Max-Age=3600; SameSite=Lax; Secure", token).parse().unwrap());
     Ok(response)
 }
 
@@ -93,6 +132,7 @@ async fn verify_hash(hash: &str, password: &str) -> bool {
 
 pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<LoginRequest>) -> Result<axum::response::Response, (StatusCode, Json<ApiError>)> {
     if !validate_csrf(&headers) { return Err(error(StatusCode::FORBIDDEN, "invalid CSRF token")); }
+    let cookie_domain = configured_cookie_domain().map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "cookie domain configuration invalid"))?;
     let key = client_key(&headers);
     let mut attempts = state.login_attempts.lock().await;
     let entry = attempts.entry(key.clone()).or_insert(crate::state::LoginWindow { attempts: 0, reset_at: Instant::now() + StdDuration::from_secs(900) });
@@ -129,7 +169,10 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(req):
     let body = serde_json::to_string(&AuthResponse { authenticated: true, user: Some(AuthUser { id, email, role }) }).map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "response encoding failed"))?;
     let mut response = axum::response::Response::new(body.into());
     response.headers_mut().insert("content-type", "application/json".parse().unwrap());
-    response.headers_mut().insert("set-cookie", format!("ayra_session={}; Path=/; Max-Age=28800; HttpOnly; SameSite=Lax; Secure", session_id).parse().unwrap());
+    if !cookie_domain.is_empty() {
+        expire_host_cookie(&mut response, "ayra_session", true);
+    }
+    response.headers_mut().append("set-cookie", format!("ayra_session={}; Path=/{cookie_domain}; Max-Age=28800; HttpOnly; SameSite=Lax; Secure", session_id).parse().unwrap());
     Ok(response)
 }
 
@@ -149,6 +192,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<
 
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<axum::response::Response, (StatusCode, Json<ApiError>)> {
     if !validate_csrf(&headers) { return Err(error(StatusCode::FORBIDDEN, "invalid CSRF token")); }
+    let cookie_domain = configured_cookie_domain().map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "cookie domain configuration invalid"))?;
     let actor = current_actor(&state, &headers).await.ok_or_else(|| error(StatusCode::UNAUTHORIZED, "authentication required"))?;
     let mut transaction = state.db.begin().await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "session revocation failed"))?;
     if let Some(session) = cookie_value(&headers, "ayra_session") {
@@ -160,7 +204,10 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result
     transaction.commit().await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "session revocation failed"))?;
     let mut response = axum::response::Response::new("{}".into());
     response.headers_mut().insert("content-type", "application/json".parse().unwrap());
-    response.headers_mut().insert("set-cookie", "ayra_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure".parse().unwrap());
+    if !cookie_domain.is_empty() {
+        expire_host_cookie(&mut response, "ayra_session", true);
+    }
+    response.headers_mut().append("set-cookie", format!("ayra_session=; Path=/{cookie_domain}; Max-Age=0; HttpOnly; SameSite=Lax; Secure").parse().unwrap());
     Ok(response)
 }
 
@@ -236,5 +283,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sessions, 0);
+    }
+
+    #[test]
+    fn cookie_domain_is_validated_and_emitted_for_subdomains() {
+        assert_eq!(
+            cookie_domain_attribute(Some(".ayraai.tech")).as_deref(),
+            Some("; Domain=.ayraai.tech"),
+        );
+        assert!(cookie_domain_attribute(Some("bad;domain")).is_none());
+        assert!(cookie_domain_attribute(Some(".ayraai..tech")).is_none());
+        assert!(cookie_domain_attribute(None).is_none());
+    }
+
+    #[test]
+    fn expiring_legacy_cookie_preserves_shared_cookie_header() {
+        let mut response = axum::response::Response::new(());
+        response.headers_mut().append(
+            "set-cookie",
+            "ayra_session=shared; Path=/; Domain=.ayraai.tech"
+                .parse()
+                .unwrap(),
+        );
+        expire_host_cookie(&mut response, "ayra_session", true);
+
+        let cookies: Vec<_> = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies.len(), 2);
+        assert!(cookies[0].contains("Domain=.ayraai.tech"));
+        assert!(cookies[1].contains("Path=/; Max-Age=0; HttpOnly"));
     }
 }

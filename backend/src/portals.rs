@@ -1,20 +1,27 @@
 use crate::{auth, state::AppState};
 use argon2::{Argon2, PasswordHasher};
 use argon2::password_hash::{rand_core::OsRng, SaltString};
+use axum::body::Body;
 use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use ayraai_shared::{
     ApiError, AuthUser, CreateTenantClientRequest, CreateTenantProjectRequest,
     CreateTenantTaskRequest, DevelopmentProjectEntry, DevelopmentTaskEntry, TenantDashboardResponse,
     TenantEntry, TenantTaskEntry,
 };
 use chrono::Utc;
+use serde::Deserialize;
 use sqlx::Row;
 use uuid::Uuid;
+
+const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+const MAX_AVATAR_JSON_BYTES: usize = 3 * 1024 * 1024;
 
 fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<ApiError>) {
     (status, Json(ApiError { error: message.to_owned() }))
@@ -332,12 +339,133 @@ async fn create_task(
     })))
 }
 
+#[derive(Deserialize)]
+struct AvatarUploadRequest {
+    mime_type: String,
+    data_base64: String,
+}
+
+fn accepted_avatar_mime(mime_type: &str, data: &[u8]) -> Option<&'static str> {
+    match mime_type {
+        "image/png" if data.starts_with(b"\x89PNG\r\n\x1a\n") => Some("image/png"),
+        "image/jpeg" if data.starts_with(&[0xff, 0xd8, 0xff]) => Some("image/jpeg"),
+        "image/webp" if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+async fn get_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, Json<ApiError>)> {
+    let (actor, tenant) = tenant_context(&state, &headers).await?;
+    if tenant.tenant_type == "client" {
+        return Err(api_error(StatusCode::FORBIDDEN, "profile photo is not available for this role"));
+    }
+    let row = sqlx::query("SELECT avatar_mime,avatar_data FROM users WHERE id=? AND status='active'")
+        .bind(&actor.id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo unavailable"))?
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "authentication required"))?;
+    let mime: Option<String> = row.get("avatar_mime");
+    let data: Option<Vec<u8>> = row.get("avatar_data");
+    let Some((mime, data)) = mime.zip(data) else {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        return Ok(response);
+    };
+    let mime = accepted_avatar_mime(&mime, &data)
+        .ok_or_else(|| api_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "stored profile photo is invalid"))?;
+    let mut response = Response::new(Body::from(data));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    Ok(response)
+}
+
+async fn upload_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AvatarUploadRequest>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let (actor, tenant) = tenant_context(&state, &headers).await?;
+    if tenant.tenant_type == "client" {
+        return Err(api_error(StatusCode::FORBIDDEN, "profile photo is not available for this role"));
+    }
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    let data = STANDARD.decode(request.data_base64.as_bytes())
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "profile photo data is invalid"))?;
+    if data.is_empty() || data.len() > MAX_AVATAR_BYTES {
+        return Err(api_error(StatusCode::PAYLOAD_TOO_LARGE, "profile photo must be between 1 byte and 2 MiB"));
+    }
+    let mime = accepted_avatar_mime(&request.mime_type, &data)
+        .ok_or_else(|| api_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "use a valid PNG, JPEG, or WebP image"))?;
+    let mut transaction = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo could not be saved"))?;
+    let updated = sqlx::query("UPDATE users SET avatar_mime=?,avatar_data=? WHERE id=? AND status='active'")
+        .bind(mime)
+        .bind(&data)
+        .bind(&actor.id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo could not be saved"))?;
+    if updated.rows_affected() != 1 {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "active account required"));
+    }
+    crate::audit::record(&mut transaction, "profile.avatar.updated", Some(&actor.email), "success", None)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo could not be saved"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let (actor, tenant) = tenant_context(&state, &headers).await?;
+    if tenant.tenant_type == "client" {
+        return Err(api_error(StatusCode::FORBIDDEN, "profile photo is not available for this role"));
+    }
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    let mut transaction = state.db.begin().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo could not be removed"))?;
+    let updated = sqlx::query("UPDATE users SET avatar_mime=NULL,avatar_data=NULL WHERE id=? AND status='active'")
+        .bind(&actor.id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo could not be removed"))?;
+    if updated.rows_affected() != 1 {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "active account required"));
+    }
+    crate::audit::record(&mut transaction, "profile.avatar.removed", Some(&actor.email), "success", None)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo could not be removed"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/tenant/dashboard", get(tenant_dashboard))
         .route("/api/tenant/clients", post(create_client))
         .route("/api/tenant/projects", post(create_project))
         .route("/api/tenant/tasks", post(create_task))
+        .route(
+            "/api/tenant/profile/avatar",
+            get(get_avatar)
+                .post(upload_avatar)
+                .delete(delete_avatar)
+                .layer(DefaultBodyLimit::max(MAX_AVATAR_JSON_BYTES)),
+        )
         .with_state(state)
 }
 
@@ -453,6 +581,59 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let project_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE tenant_id=?").bind(other_tenant).fetch_one(&state.db).await.unwrap();
         assert_eq!(project_count, 1);
+    }
+
+    #[tokio::test]
+    async fn profile_avatar_is_validated_persisted_and_scoped_to_the_session_user() {
+        let root = TempDir::new().unwrap();
+        let state = test_state(&root).await;
+        let (tenant_id, session) = seed_tenant(&state, "franchise", "owner@example.test", None).await;
+        let app = app::router(state.clone());
+        let png = b"\x89PNG\r\n\x1a\nprofile-test";
+        let body = serde_json::json!({
+            "mime_type": "image/png",
+            "data_base64": STANDARD.encode(png),
+        }).to_string();
+        let response = app.clone().oneshot(request(Method::POST, "/api/tenant/profile/avatar", &session, &body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let response = app.clone().oneshot(request(Method::GET, "/api/tenant/profile/avatar", &session, "")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap().as_ref(), png);
+
+        let (_, other_session) = seed_tenant(&state, "franchise", "other@example.test", None).await;
+        let response = app.clone().oneshot(request(Method::GET, "/api/tenant/profile/avatar", &other_session, "")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let response = app.clone().oneshot(request(Method::DELETE, "/api/tenant/profile/avatar", &session, "")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let response = app.oneshot(request(Method::GET, "/api/tenant/profile/avatar", &session, "")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let stored_tenant_id: String = sqlx::query_scalar("SELECT tenant_id FROM users WHERE email='owner@example.test'")
+            .fetch_one(&state.db).await.unwrap();
+        assert_eq!(stored_tenant_id, tenant_id);
+    }
+
+    #[tokio::test]
+    async fn profile_avatar_rejects_mime_mismatch_and_oversized_images() {
+        let root = TempDir::new().unwrap();
+        let state = test_state(&root).await;
+        let (_, session) = seed_tenant(&state, "franchise", "owner@example.test", None).await;
+        let app = app::router(state);
+        let mismatch = serde_json::json!({
+            "mime_type": "image/png",
+            "data_base64": STANDARD.encode(b"not an image"),
+        }).to_string();
+        let response = app.clone().oneshot(request(Method::POST, "/api/tenant/profile/avatar", &session, &mismatch)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let oversized = serde_json::json!({
+            "mime_type": "image/png",
+            "data_base64": STANDARD.encode([b"\x89PNG\r\n\x1a\n".as_slice(), &vec![0; MAX_AVATAR_BYTES]].concat()),
+        }).to_string();
+        let response = app.oneshot(request(Method::POST, "/api/tenant/profile/avatar", &session, &oversized)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]
