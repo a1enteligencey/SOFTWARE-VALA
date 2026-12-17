@@ -269,29 +269,52 @@ async fn factory_pipeline_run(
         .into_iter()
         .find(|template| template.name == request.template_name)
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "unknown pipeline template"))?;
-    let project_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND status='active')",
-    )
-    .bind(&request.project_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "project lookup failed"))?;
-    if !project_exists {
-        return Err(api_error(StatusCode::NOT_FOUND, "active project not found"));
-    }
-
     let batch_id = Uuid::new_v4().to_string();
+    let create_project = request
+        .project_id
+        .as_ref()
+        .is_none_or(|id| id.trim().is_empty());
+    let project_id = match request.project_id.filter(|id| !id.trim().is_empty()) {
+        Some(project_id) => {
+            let project_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND status='active')",
+            )
+            .bind(&project_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "project lookup failed"))?;
+            if !project_exists {
+                return Err(api_error(StatusCode::NOT_FOUND, "active project not found"));
+            }
+            project_id
+        }
+        None => Uuid::new_v4().to_string(),
+    };
+    let project_name = format!("Factory {} {}", template.name, &batch_id[..8]);
     let timestamp = Utc::now().to_rfc3339();
     let mut transaction = state
         .db
         .begin()
         .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "pipeline transaction failed"))?;
+    if create_project {
+        sqlx::query(
+            "INSERT INTO projects(id,name,owner_email,status,created_at) VALUES(?,?,?,'active',?)",
+        )
+        .bind(&project_id)
+        .bind(&project_name)
+        .bind(&actor.email)
+        .bind(&timestamp)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "pipeline project creation failed"))?;
+    }
+
     sqlx::query(
         "INSERT INTO factory_runs(batch_id,project_id,template_name,created_by,created_at) VALUES(?,?,?,?,?)",
     )
     .bind(&batch_id)
-    .bind(&request.project_id)
+    .bind(&project_id)
     .bind(&template.name)
     .bind(&actor.email)
     .bind(&timestamp)
@@ -307,7 +330,7 @@ async fn factory_pipeline_run(
              VALUES(?,?,?,?,'queued',?,?,?,?)",
         )
         .bind(&task_id)
-        .bind(&request.project_id)
+        .bind(&project_id)
         .bind(&task.title)
         .bind(&task.description)
         .bind(&actor.email)
@@ -321,7 +344,8 @@ async fn factory_pipeline_run(
     }
     let details = serde_json::json!({
         "batch_id": batch_id,
-        "project_id": request.project_id,
+        "project_id": project_id,
+        "project_created": create_project,
         "template_name": template.name,
         "task_count": task_ids.len()
     })
@@ -343,7 +367,7 @@ async fn factory_pipeline_run(
         StatusCode::CREATED,
         Json(FactoryPipelineRunResponse {
             batch_id,
-            project_id: request.project_id,
+            project_id,
             template_name: template.name,
             task_ids,
         }),
@@ -911,7 +935,7 @@ mod tests {
             State(state.clone()),
             headers.clone(),
             Json(FactoryPipelineRunRequest {
-                project_id: project_id.clone(),
+                project_id: Some(project_id.clone()),
                 template_name: "hello_pipeline".to_owned(),
             }),
         )
@@ -998,7 +1022,7 @@ mod tests {
             State(state.clone()),
             headers,
             Json(FactoryPipelineRunRequest {
-                project_id,
+                project_id: Some(project_id),
                 template_name: "not-a-template".to_owned(),
             }),
         )
@@ -1010,6 +1034,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(run_count, 1);
+    }
+
+    #[tokio::test]
+    async fn factory_pipeline_without_project_creates_project_and_tasks_together() {
+        let root = TempDir::new().unwrap();
+        let state = test_state(&root).await;
+        let headers = seed_admin(&state).await;
+        let (_, response) = factory_pipeline_run(
+            State(state.clone()),
+            headers,
+            Json(FactoryPipelineRunRequest {
+                project_id: None,
+                template_name: "translate_demo".to_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+        let project = sqlx::query(
+            "SELECT name,owner_email,status FROM projects WHERE id=?",
+        )
+        .bind(&response.0.project_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(project.get::<String, _>("name").starts_with("Factory translate_demo "));
+        assert_eq!(project.get::<String, _>("owner_email"), "admin@example.test");
+        assert_eq!(project.get::<String, _>("status"), "active");
+        let tasks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE batch_id=? AND project_id=? AND status='queued'")
+            .bind(&response.0.batch_id)
+            .bind(&response.0.project_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(tasks, 1);
+        let audit_details: String = sqlx::query_scalar(
+            "SELECT details FROM audit_logs WHERE action='factory.pipeline_run' AND details LIKE ?",
+        )
+        .bind(format!("%{}%", response.0.batch_id))
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(audit_details.contains("\"project_created\":true"));
     }
 
     #[tokio::test]

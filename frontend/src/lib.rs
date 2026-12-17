@@ -1639,8 +1639,9 @@ fn FactoryPage(csrf: RwSignal<String>) -> impl IntoView {
         });
     };
     let run_pipeline = move |_| {
+        let project_id = selected_project.get();
         let body = serde_json::to_string(&FactoryPipelineRunRequest {
-            project_id: selected_project.get(),
+            project_id: (!project_id.trim().is_empty()).then_some(project_id),
             template_name: selected_template.get(),
         })
         .unwrap();
@@ -1703,7 +1704,7 @@ fn FactoryPage(csrf: RwSignal<String>) -> impl IntoView {
                     <div class="stack-form">
                         <label><span>"Project"</span>
                             <select prop:value=move || selected_project.get() on:change=move |event|selected_project.set(event_target_value(&event))>
-                                <option value="">"Select project"</option>
+                                <option value="">"Create a new Factory project"</option>
                                 {move || projects.get().into_iter().map(|project| view! {
                                     <option value={project.id.clone()}>{project.name}</option>
                                 }).collect_view()}
@@ -1716,7 +1717,7 @@ fn FactoryPage(csrf: RwSignal<String>) -> impl IntoView {
                                 }).collect_view())}
                             </select>
                         </label>
-                        <button type="button" class="primary-button" disabled=move || selected_project.get().is_empty() on:click=run_pipeline>"Run safe pipeline"</button>
+                        <button type="button" class="primary-button" on:click=run_pipeline>"Run safe pipeline"</button>
                     </div>
                 </article>
                 <article class="panel-card">

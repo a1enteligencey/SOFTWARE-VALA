@@ -74,7 +74,7 @@ pub struct FactoryPipelineTaskTemplate { pub title: String, pub description: Str
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FactoryPipelineTemplate { pub name: String, pub description: String, pub tasks: Vec<FactoryPipelineTaskTemplate> }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FactoryPipelineRunRequest { pub project_id: String, pub template_name: String }
+pub struct FactoryPipelineRunRequest { pub project_id: Option<String>, pub template_name: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FactoryPipelineRunResponse { pub batch_id: String, pub project_id: String, pub template_name: String, pub task_ids: Vec<String> }
 #[derive(Clone, Debug, Serialize, Deserialize)]
