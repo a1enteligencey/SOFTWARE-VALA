@@ -17,6 +17,7 @@ thread_local! {
     static LIVE_ICE_HANDLER: RefCell<Option<Closure<dyn FnMut(RtcPeerConnectionIceEvent)>>> = const { RefCell::new(None) };
     static UNLOCKED_AUDIO_CONTEXT: RefCell<Option<AudioContext>> = const { RefCell::new(None) };
     static TASK_POLL_HANDLERS: RefCell<HashMap<i32, Closure<dyn FnMut()>>> = RefCell::new(HashMap::new());
+    static BLINK_HANDLERS: RefCell<HashMap<i32, Closure<dyn FnMut()>>> = RefCell::new(HashMap::new());
 }
 
 fn prime_audio_context(notice: RwSignal<String>) {
@@ -167,6 +168,28 @@ async fn api<T: DeserializeOwned>(method:&str,url:&str,body:Option<&str>,csrf:Op
  let o=RequestInit::new(); o.set_method(method); o.set_mode(RequestMode::SameOrigin); o.set_credentials(RequestCredentials::Include); o.set_headers(&headers); if let Some(b)=body{o.set_body(&wasm_bindgen::JsValue::from_str(b));}
  let request=Request::new_with_str_and_init(url,&o).map_err(|_|"request failed")?; let value=JsFuture::from(window.fetch_with_request(&request)).await.map_err(|_|"network failed")?; let response:Response=value.dyn_into().map_err(|_|"response failed")?; let status=response.status(); let text=JsFuture::from(response.text().map_err(|_|"response unavailable")?).await.map_err(|_|"response read failed")?; let text=text.as_string().unwrap_or_default(); if !response.ok(){return Err(serde_json::from_str::<ApiError>(&text).map(|e|e.error).unwrap_or_else(|_|format!("request failed ({status})")));} serde_json::from_str(&text).map(|v|(status,v)).map_err(|_|"invalid response".to_owned())
 }
+async fn api_empty(method:&str,url:&str,csrf:&str)->Result<u16,String>{
+    let window=web_sys::window().ok_or("browser unavailable")?;
+    let headers=Headers::new().map_err(|_|"headers unavailable")?;
+    headers.set("accept","application/json").map_err(|_|"headers unavailable")?;
+    headers.set("x-csrf-token",csrf).map_err(|_|"headers unavailable")?;
+    let options=RequestInit::new();
+    options.set_method(method);
+    options.set_mode(RequestMode::SameOrigin);
+    options.set_credentials(RequestCredentials::Include);
+    options.set_headers(&headers);
+    let request=Request::new_with_str_and_init(url,&options).map_err(|_|"request failed")?;
+    let value=JsFuture::from(window.fetch_with_request(&request)).await.map_err(|_|"network failed")?;
+    let response:Response=value.dyn_into().map_err(|_|"response failed")?;
+    let status=response.status();
+    let text=JsFuture::from(response.text().map_err(|_|"response unavailable")?).await
+        .map_err(|_|"response read failed")?.as_string().unwrap_or_default();
+    if !response.ok(){
+        return Err(serde_json::from_str::<ApiError>(&text).map(|error|error.error)
+            .unwrap_or_else(|_|format!("request failed ({status})")));
+    }
+    Ok(status)
+}
 fn handle_stream_event<T:DeserializeOwned,F:FnMut(&str)>(data:&mut String,on_delta:&mut F,final_response:&mut Option<T>)->Result<(),String>{
  if data.is_empty(){return Ok(())}
  let event:serde_json::Value=serde_json::from_str(data).map_err(|_|"invalid AYRA stream event".to_owned())?;data.clear();
@@ -245,7 +268,7 @@ fn Topbar(role: String, active_tool: RwSignal<String>, language: RwSignal<String
         <header class="topbar">
             <div class="topbar-title">
                 <span class="eyebrow">"CONTROL CENTER"</span>
-                <h1>{move||match route().as_str(){"/boss"=>"Boss Approval", "/ceo"=>"AYRA AI CEO Control", "/super-admin/tenants"=>"Tenants & Roles", "/development"=>"Development #3", "/factory"=>"Factory", "/browser-ai"=>"Browser AI", "/git"=>"Git", "/deploy"=>"Deploy & Monitor", _=>"Super Admin Overview"}}</h1>
+                <h1>{move||match route().as_str(){"/boss"=>"Boss Approval", "/ceo"=>"AYRA AI CEO Control", "/super-admin/tenants"=>"Tenants & Roles", "/development"=>"Development", "/factory"=>"Factory", "/browser-ai"=>"Browser AI", "/git"=>"Git", "/deploy"=>"Deploy & Monitor", "/cybersecurity"=>"Cybersecurity", "/influencers"=>"Influencer Management", _=>"Super Admin Overview"}}</h1>
             </div>
             <div class="topbar-actions" aria-label="Global actions">
                 <span class="ayra-status-chip" role="status"><span class="status-dot success"></span>{move||status.get()}</span>
@@ -635,11 +658,39 @@ fn AyraAvatarVideo(
     state: RwSignal<String>,
     mouth_pulse: RwSignal<bool>,
 ) -> impl IntoView {
+    let blinking = RwSignal::new(false);
+    if let Some(window) = web_sys::window() {
+        let next_blink = Rc::new(Cell::new(js_sys::Date::now() + 3000.0 + js_sys::Math::random() * 3000.0));
+        let close_blink = Rc::new(Cell::new(0.0));
+        let next = next_blink.clone();
+        let close = close_blink.clone();
+        let blink_signal = blinking;
+        let callback = Closure::wrap(Box::new(move || {
+            let now = js_sys::Date::now();
+            if blink_signal.get() {
+                if now >= close.get() {
+                    blink_signal.set(false);
+                    next.set(now + 3000.0 + js_sys::Math::random() * 3000.0);
+                }
+            } else if now >= next.get() {
+                blink_signal.set(true);
+                close.set(now + 280.0);
+            }
+        }) as Box<dyn FnMut()>);
+        if let Ok(interval) = window.set_interval_with_callback_and_timeout_and_arguments_0(callback.as_ref().unchecked_ref(), 25) {
+            BLINK_HANDLERS.with(|handlers| { handlers.borrow_mut().insert(interval, callback); });
+            on_cleanup(move || {
+                if let Some(window) = web_sys::window() { window.clear_interval_with_handle(interval); }
+                BLINK_HANDLERS.with(|handlers| { handlers.borrow_mut().remove(&interval); });
+            });
+        }
+    }
     view! {
         <figure
             class="ayra-avatar-stage"
             data-state=move || state.get().to_ascii_lowercase()
             data-mouth-pulse=move || if mouth_pulse.get() { "true" } else { "false" }
+            data-blinking=move || if blinking.get() { "true" } else { "false" }
         >
             <div class="ayra-avatar-scene">
                 <video
@@ -1490,6 +1541,7 @@ fn TenantPortal(csrf: RwSignal<String>, actor: AuthUser) -> impl IntoView {
                         <p>{format!("Signed in as {} · {}", actor.email, actor.role)}</p>
                     </div>
                 </div>
+                {if matches!(actor.role.as_str(), "reseller" | "franchise") { view! { <a class="secondary-button tenant-influencer-link" href="/influencers">"Influencer Management"</a> }.into_any() } else { ().into_any() }}
                 <p class="dashboard-error" role="alert">{move || error.get()}</p>
                 <p class="dev-notice" role="status">{move || notice.get()}</p>
                 <Show when=move || dashboard.get().is_some() fallback=|| ()>
@@ -1806,6 +1858,196 @@ fn BrowserAiPage() -> impl IntoView {
 }
 
 #[component]
+fn SecurityPage() -> impl IntoView {
+    let status = RwSignal::new(None::<SecurityStatusResponse>);
+    let audit = RwSignal::new(None::<SecurityAuditPage>);
+    let failed_logins = RwSignal::new(None::<FailedLoginPage>);
+    let error = RwSignal::new(String::new());
+    let refresh = move || {
+        spawn_local(async move {
+            match api::<SecurityStatusResponse>("GET", "/api/development/security/status", None, None).await {
+                Ok((_, value)) => status.set(Some(value)),
+                Err(message) => error.set(message),
+            }
+            match api::<SecurityAuditPage>("GET", "/api/development/security/audit-summary?limit=10", None, None).await {
+                Ok((_, value)) => audit.set(Some(value)),
+                Err(message) => error.set(message),
+            }
+            match api::<FailedLoginPage>("GET", "/api/development/security/failed-logins?limit=10", None, None).await {
+                Ok((_, value)) => failed_logins.set(Some(value)),
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    refresh();
+    view! {
+        <div class="page">
+            <div class="page-heading"><div><span class="eyebrow">"LIVE, READ-ONLY CHECKS"</span><h2>"Cybersecurity"</h2><p>"Configuration and audit signals only; configured integrations are not represented as active protection."</p></div></div>
+            <p class="dashboard-error" role="alert">{move || error.get()}</p>
+            {move || status.get().map(|value| view! {
+                <div class="content-grid">
+                    <article class="panel-card">
+                        <h3>"Service health"</h3>
+                        <div class="record-row"><strong>"Backend"</strong><span>{value.backend_health}</span></div>
+                        <div class="record-row"><strong>"Database integrity"</strong><span>{value.database_health}</span></div>
+                        <div class="record-row"><strong>"HTTPS domain"</strong><span>{value.https.domain}</span></div>
+                        <div class="record-row"><strong>"Certificate"</strong><span>{format!("{} · {}", value.https.status, value.https.days_remaining.map(|days| format!("{days} days remaining")).unwrap_or_else(|| "expiry unknown".to_owned()))}</span></div>
+                        <small>{value.https.note}</small>
+                    </article>
+                    <article class="panel-card">
+                        <h3>"Security configuration"</h3>
+                        <div class="record-row"><strong>"Key Vault"</strong><span>{if value.vault_configured {"Configured"} else {"Disabled"}}</span></div>
+                        <div class="record-row"><strong>"Failed logins (24h)"</strong><span>{value.failed_logins_24h}</span></div>
+                        <div class="record-row"><strong>"WAF"</strong><span>{value.waf_status}</span></div>
+                        <div class="record-row"><strong>"IDS"</strong><span>{value.ids_status}</span></div>
+                        <div class="record-row"><strong>"Semgrep"</strong><span>{value.semgrep_status}</span></div>
+                        <div class="record-row"><strong>"Trivy"</strong><span>{value.trivy_status}</span></div>
+                    </article>
+                </div>
+            })}
+            <article class="panel-card">
+                <h3>"Critical audit activity"</h3>
+                {move || audit.get().map(|page| if page.events.is_empty() { view! { <p>"No critical audit events in the current page."</p> }.into_any() } else { page.events.into_iter().map(|event| view! {
+                    <div class="record-row"><strong>{event.action}</strong><span>{event.result}</span><small>{format!("{} · {}", event.actor_email.unwrap_or_else(|| "system".to_owned()), event.created_at)}</small></div>
+                }).collect_view().into_any() })}
+            </article>
+            <article class="panel-card">
+                <h3>"Failed login attempts (24h)"</h3>
+                {move || failed_logins.get().map(|page| if page.events.is_empty() { view! { <p>"No failed logins recorded in the current page."</p> }.into_any() } else { page.events.into_iter().map(|event| view! {
+                    <div class="record-row"><strong>{event.actor_email.unwrap_or_else(|| "Unknown account".to_owned())}</strong><span>{event.result}</span><small>{event.created_at}</small></div>
+                }).collect_view().into_any() })}
+            </article>
+            <button type="button" class="secondary-button" on:click=move |_| refresh()>"Refresh checks"</button>
+        </div>
+    }
+}
+
+#[component]
+fn InfluencersPage(csrf: RwSignal<String>) -> impl IntoView {
+    let influencers = RwSignal::new(Vec::<InfluencerEntry>::new());
+    let leads = RwSignal::new(Vec::<InfluencerLeadEntry>::new());
+    let name = RwSignal::new(String::new());
+    let platform = RwSignal::new(String::new());
+    let handle = RwSignal::new(String::new());
+    let selected_influencer = RwSignal::new(String::new());
+    let source_note = RwSignal::new(String::new());
+    let error = RwSignal::new(String::new());
+    let notice = RwSignal::new(String::new());
+    let refresh = move || {
+        spawn_local(async move {
+            match api::<Vec<InfluencerEntry>>("GET", "/api/development/influencers", None, None).await {
+                Ok((_, value)) => influencers.set(value),
+                Err(message) => error.set(message),
+            }
+            match api::<Vec<InfluencerLeadEntry>>("GET", "/api/development/influencers/leads", None, None).await {
+                Ok((_, value)) => leads.set(value),
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    refresh();
+    let create_influencer = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        let body = serde_json::to_string(&CreateInfluencerRequest {
+            name: name.get(),
+            platform: platform.get(),
+            handle: handle.get(),
+        }).unwrap();
+        let token = csrf.get();
+        spawn_local(async move {
+            match api::<InfluencerEntry>("POST", "/api/development/influencers", Some(&body), Some(&token)).await {
+                Ok((_, created)) => {
+                    selected_influencer.set(created.id.clone());
+                    name.set(String::new());
+                    platform.set(String::new());
+                    handle.set(String::new());
+                    notice.set("Influencer record saved.".to_owned());
+                    refresh();
+                }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    let create_lead = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        let body = serde_json::to_string(&CreateInfluencerLeadRequest {
+            influencer_id: selected_influencer.get(),
+            source_note: source_note.get(),
+        }).unwrap();
+        let token = csrf.get();
+        spawn_local(async move {
+            match api::<InfluencerLeadEntry>("POST", "/api/development/influencers/leads", Some(&body), Some(&token)).await {
+                Ok(_) => {
+                    source_note.set(String::new());
+                    notice.set("Lead note saved.".to_owned());
+                    refresh();
+                }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    view! {
+        <div class="page">
+            <div class="page-heading"><div><span class="eyebrow">"TENANT-SCOPED RECORDS"</span><h2>"Influencer Management"</h2><p>"Manual influencer records and lead notes. No scraping, outreach, or third-party access is performed."</p></div></div>
+            <p class="dashboard-error" role="alert">{move || error.get()}</p>
+            <p class="dev-notice" role="status">{move || notice.get()}</p>
+            <div class="content-grid">
+                <article class="panel-card">
+                    <h3>"Add influencer"</h3>
+                    <form class="stack-form" on:submit=create_influencer>
+                        <label><span>"Name"</span><input prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event)) required maxlength="120"/></label>
+                        <label><span>"Platform"</span><input prop:value=move || platform.get() on:input=move |event| platform.set(event_target_value(&event)) required maxlength="32" placeholder="Instagram, YouTube, etc."/></label>
+                        <label><span>"Handle"</span><input prop:value=move || handle.get() on:input=move |event| handle.set(event_target_value(&event)) required maxlength="120"/></label>
+                        <button class="primary-button">"Save influencer"</button>
+                    </form>
+                </article>
+                <article class="panel-card">
+                    <h3>"Record a lead note"</h3>
+                    <form class="stack-form" on:submit=create_lead>
+                        <label><span>"Influencer"</span><select prop:value=move || selected_influencer.get() on:change=move |event| selected_influencer.set(event_target_value(&event)) required>
+                            <option value="">"Select influencer"</option>
+                            {move || influencers.get().into_iter().map(|item| view! { <option value={item.id.clone()}>{format!("{} · {}", item.name, item.handle)}</option> }).collect_view()}
+                        </select></label>
+                        <label><span>"Note"</span><textarea prop:value=move || source_note.get() on:input=move |event| source_note.set(event_target_value(&event)) required maxlength="5000"></textarea></label>
+                        <button class="primary-button">"Save note"</button>
+                    </form>
+                </article>
+            </div>
+            <article class="panel-card">
+                <h3>"Influencers"</h3>
+                {move || influencers.get().into_iter().map(|item| {
+                    let id = item.id.clone();
+                    let csrf = csrf;
+                    let refresh = refresh;
+                    view! {
+                        <div class="record-row">
+                            <strong>{item.name}</strong><span>{item.platform}</span><small>{item.handle}</small>
+                            <button type="button" class="influencer-remove-button" on:click=move |_| {
+                                let token = csrf.get();
+                                let url = format!("/api/development/influencers/{id}");
+                                spawn_local(async move {
+                                    match api_empty("DELETE", &url, &token).await {
+                                        Ok(_) => { notice.set("Influencer removed.".to_owned()); refresh(); }
+                                        Err(message) => error.set(message),
+                                    }
+                                });
+                            }>"Remove"</button>
+                        </div>
+                    }
+                }).collect_view()}
+            </article>
+            <article class="panel-card">
+                <h3>"Recent lead notes"</h3>
+                {move || leads.get().into_iter().map(|lead| view! {
+                    <div class="record-row"><strong>{lead.status}</strong><span>{lead.created_at}</span><small>{lead.source_note}</small></div>
+                }).collect_view()}
+            </article>
+            <button type="button" class="secondary-button" on:click=move |_| refresh()>"Refresh records"</button>
+        </div>
+    }
+}
+
+#[component]
 fn GitPage() -> impl IntoView {
     let status = RwSignal::new(None::<GitReadStatus>);
     let diff = RwSignal::new(None::<GitDiffResponse>);
@@ -1930,10 +2172,10 @@ fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{
     let active_panel_tool=RwSignal::new(String::new());
     let language=RwSignal::new(web_sys::window().and_then(|w|w.local_storage().ok().flatten()).and_then(|s|s.get_item("ayra_language").ok().flatten()).unwrap_or_else(||"auto".to_owned()));
     let panel_status=RwSignal::new("Idle".to_owned());
-    if matches!(role.as_str(), "reseller" | "franchise" | "client") {
+    if matches!(role.as_str(), "reseller" | "franchise" | "client") && path != "/influencers" {
         return view! { <TenantPortal csrf actor/> }.into_any();
     }
-    let allowed=role=="super_admin" || (role=="boss" && path=="/boss");
+    let allowed=role=="super_admin" || (role=="boss" && path=="/boss") || (matches!(role.as_str(), "reseller" | "franchise") && path=="/influencers");
     if !allowed { return view!{<main class="auth-page"><section class="auth-card"><span class="eyebrow">"403 FORBIDDEN"</span><h1>"Access denied"</h1><p>"Your role does not have access to this route."</p></section></main>}.into_any(); }
     if path=="/development" { return view!{<DevelopmentPage csrf/>}.into_any(); }
     if path=="/ayra-agent" { return view!{<AyraAgentPage csrf/>}.into_any(); }
@@ -1952,6 +2194,8 @@ fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{
                     "/browser-ai"=>view!{<BrowserAiPage/>}.into_any(),
                     "/git"=>view!{<GitPage/>}.into_any(),
                     "/deploy"=>view!{<DeployPage/>}.into_any(),
+                    "/cybersecurity"=>view!{<SecurityPage/>}.into_any(),
+                    "/influencers"=>view!{<InfluencersPage csrf/>}.into_any(),
                     _=>view!{<Placeholder path=path.clone()/>}.into_any()
                 }}</main>
             </section>
@@ -2394,7 +2638,7 @@ fn task_status_class(status: &str) -> &'static str {
 
 #[component]
 fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
-    let browser_open=RwSignal::new(false); let explorer_open=RwSignal::new(false); let project_create_open=RwSignal::new(false); let pending_approvals=RwSignal::new(None::<i64>);
+    let browser_open=RwSignal::new(false); let explorer_open=RwSignal::new(false); let project_create_open=RwSignal::new(false); let pending_approvals=RwSignal::new(None::<i64>); let browser_runtime=RwSignal::new(None::<BrowserRuntimeStatus>);
     let projects=RwSignal::new(Vec::<DevelopmentProjectEntry>::new()); let selected_project=RwSignal::new(String::new()); let new_project_name=RwSignal::new(String::new());
     let files=RwSignal::new(Vec::<DevelopmentFileEntry>::new()); let tasks=RwSignal::new(Vec::<DevelopmentTaskEntry>::new()); let preview=RwSignal::new(None::<DevelopmentFileContentResponse>);
     let events=RwSignal::new(Vec::<SystemEvent>::new());  let active_tool=RwSignal::new(String::new()); let key_count=RwSignal::new(0usize); let memory_offset=RwSignal::new(0i64); let batch_tasks_time=RwSignal::new(String::new()); let keys=RwSignal::new(Vec::<AyraKeyEntry>::new()); let key_label=RwSignal::new(String::new()); let key_type=RwSignal::new("other".to_owned()); let key_url=RwSignal::new(String::new()); let key_username=RwSignal::new(String::new()); let key_password=RwSignal::new(String::new()); let key_form_open=RwSignal::new(false); let memories=RwSignal::new(Vec::<AyraMemoryEntry>::new()); let memory_text=RwSignal::new(String::new()); let memory_category=RwSignal::new(String::new()); let batch_tasks_text=RwSignal::new(String::new()); let task_title=RwSignal::new(String::new()); let notice=RwSignal::new(String::new()); let ayra_action=RwSignal::new("Idle".to_owned()); let engine_label=RwSignal::new("Checking runtime...".to_owned()); let ayra_state=RwSignal::new("idle".to_owned()); let language=RwSignal::new(web_sys::window().and_then(|w|w.local_storage().ok().flatten()).and_then(|s|s.get_item("ayra_language").ok().flatten()).unwrap_or_else(||"auto".to_owned())); let voice_target=RwSignal::new("composer".to_owned()); let voice_muted=RwSignal::new(web_sys::window().and_then(|w|w.local_storage().ok().flatten()).and_then(|s|s.get_item("ayra_voice_muted").ok().flatten()).is_some_and(|v|v=="true")); let messages=RwSignal::new(Vec::<AyraMessageEntry>::new()); let streaming_reply=RwSignal::new(String::new());
@@ -2403,29 +2647,8 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
     let push_event=move|kind:&'static str,text:String| events.update(|items|items.insert(0,SystemEvent{kind,text,timestamp:system_timestamp()}));
     spawn_local(async move{if let Ok((_,overview))=api::<OverviewResponse>("GET","/api/super-admin/overview",None,None).await{pending_approvals.set(Some(overview.pending_approvals));}});
 
-fn task_status_class(status: &str) -> &'static str {
-    match status {
-        "queued" => "queued",
-        "running" => "running",
-        "completed" => "completed",
-        "failed" => "failed",
-        _ => "unknown",
-    }
-}
-
     let load_project=std::sync::Arc::new(move||{let project_id=selected_project.get();files.set(Vec::new());tasks.set(Vec::new());preview.set(None);streaming_reply.set(String::new());load_ayra_history(project_id.clone(),selected_project,messages,history_status,notice);if project_id.is_empty(){return;}let f=project_id.clone();let t=project_id.clone();spawn_local(async move{let url=format!("/api/development/projects/{f}/files");if let Ok((_,v))=api::<Vec<DevelopmentFileEntry>>("GET",&url,None,None).await{files.set(v);}let url=format!("/api/development/projects/{t}/tasks");if let Ok((_,v))=api::<Vec<DevelopmentTaskEntry>>("GET",&url,None,None).await{tasks.set(v);}});});
     let load_project_for_projects=load_project.clone();
-    let load_projects=std::sync::Arc::new(move||{let load_project=load_project_for_projects.clone();spawn_local(async move{match api::<Vec<DevelopmentProjectEntry>>("GET","/api/development/projects",None,None).await{Ok((_,value))=>{let stored=web_sys::window().and_then(|w|w.local_storage().ok().flatten()).and_then(|s|s.get_item("ayra_selected_project").ok().flatten());let current=selected_project.get();let selected=if value.iter().any(|p|p.id==current){current}else if stored.as_ref().is_some_and(|id|value.iter().any(|p|p.id==*id)){stored.unwrap()}else{value.first().map(|p|p.id.clone()).unwrap_or_default()};selected_project.set(selected.clone());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){if selected.is_empty(){let _=storage.remove_item("ayra_selected_project");}else{let _=storage.set_item("ayra_selected_project",&selected);}}projects.set(value);load_project();},Err(message)=>notice.set(message)}});});
-    load_projects();
-    spawn_local(async move { if let Ok((_,value))=api::<Vec<AyraKeyEntry>>("GET","/api/development/keys",None,None).await { key_count.set(value.len()); } });
-    spawn_local(async move { if let Ok((_,value))=api::<serde_json::Value>("GET","/api/development/voice/status",None,None).await { engine_label.set(format!("Translate: {} | STT: {} | TTS: {}",value.get("translate").and_then(|v|v.as_str()).unwrap_or("unknown"),value.get("stt").and_then(|v|v.as_str()).unwrap_or("unknown"),value.get("tts").and_then(|v|v.as_str()).unwrap_or("unknown"))); } });
-
-    let create_project=std::sync::Arc::new(move||{let body=serde_json::to_string(&CreateDevelopmentProjectRequest{name:new_project_name.get()}).unwrap();let token=csrf.get();let load_projects=load_projects.clone();spawn_local(async move{match api::<DevelopmentProjectEntry>("POST","/api/development/projects",Some(&body),Some(&token)).await{    Ok((_,project))=>{selected_project.set(project.id.clone());messages.set(Vec::new());events.set(Vec::new());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_selected_project",&project.id);}new_project_name.set(String::new());project_create_open.set(false);notice.set(format!("Project created: {}",project.name));load_projects();},Err(message)=>notice.set(message)}});});
-
-    let create_project_handler=create_project.clone();
-    let create_project_callback=Callback::new(move |_: ()| create_project_handler());
-    let load_project_for_upload=load_project.clone();
-    let on_file_change=move|ev:leptos::ev::Event|{let input=event_target::<web_sys::HtmlInputElement>(&ev);let Some(file)=input.files().and_then(|files|files.get(0))else{return};input.set_value("");let project_id=selected_project.get();if project_id.is_empty(){notice.set("Select or create a project before uploading.".to_owned());return;}let token=csrf.get();let name=file.name();let size=file.size() as i64;let load_project=load_project_for_upload.clone();notice.set(format!("Uploading {} ({})...",name,format_bytes(size)));ayra_action.set(format!("Uploading {}",name));spawn_local(async move{match upload_file_api(&project_id,&file,&token).await{Ok(metadata)=>{let short=metadata.sha256.chars().take(12).collect::<String>();let message=format!("Uploaded {} (sha256 {})",metadata.filename,short);notice.set(message.clone());push_event("SYSTEM",message);ayra_action.set("Idle".to_owned());load_project();},Err(message)=>{notice.set(message.clone());push_event("SYSTEM",message);ayra_action.set("Idle".to_owned());}}});};
     let active_tool_for_task_poll=active_tool;
     let selected_project_for_task_poll=selected_project;
     let tasks_for_task_poll=tasks;
@@ -2462,6 +2685,18 @@ fn task_status_class(status: &str) -> &'static str {
             });
         }
     }
+    let load_projects=std::sync::Arc::new(move||{let load_project=load_project_for_projects.clone();spawn_local(async move{match api::<Vec<DevelopmentProjectEntry>>("GET","/api/development/projects",None,None).await{Ok((_,value))=>{let stored=web_sys::window().and_then(|w|w.local_storage().ok().flatten()).and_then(|s|s.get_item("ayra_selected_project").ok().flatten());let current=selected_project.get();let selected=if value.iter().any(|p|p.id==current){current}else if stored.as_ref().is_some_and(|id|value.iter().any(|p|p.id==*id)){stored.unwrap()}else{value.first().map(|p|p.id.clone()).unwrap_or_default()};selected_project.set(selected.clone());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){if selected.is_empty(){let _=storage.remove_item("ayra_selected_project");}else{let _=storage.set_item("ayra_selected_project",&selected);}}projects.set(value);load_project();},Err(message)=>notice.set(message)}});});
+    load_projects();
+    spawn_local(async move { if let Ok((_,value))=api::<Vec<AyraKeyEntry>>("GET","/api/development/keys",None,None).await { key_count.set(value.len()); } });
+    spawn_local(async move { if let Ok((_,value))=api::<serde_json::Value>("GET","/api/development/voice/status",None,None).await { engine_label.set(format!("Translate: {} | STT: {} | TTS: {}",value.get("translate").and_then(|v|v.as_str()).unwrap_or("unknown"),value.get("stt").and_then(|v|v.as_str()).unwrap_or("unknown"),value.get("tts").and_then(|v|v.as_str()).unwrap_or("unknown"))); } });
+    spawn_local(async move { match api::<BrowserRuntimeStatus>("GET","/api/development/browser/status",None,None).await { Ok((_,value))=>browser_runtime.set(Some(value)),Err(error)=>notice.set(format!("Browser status unavailable: {error}")) } });
+
+    let create_project=std::sync::Arc::new(move||{let body=serde_json::to_string(&CreateDevelopmentProjectRequest{name:new_project_name.get()}).unwrap();let token=csrf.get();let load_projects=load_projects.clone();spawn_local(async move{match api::<DevelopmentProjectEntry>("POST","/api/development/projects",Some(&body),Some(&token)).await{    Ok((_,project))=>{selected_project.set(project.id.clone());messages.set(Vec::new());events.set(Vec::new());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_selected_project",&project.id);}new_project_name.set(String::new());project_create_open.set(false);notice.set(format!("Project created: {}",project.name));load_projects();},Err(message)=>notice.set(message)}});});
+
+    let create_project_handler=create_project.clone();
+    let create_project_callback=Callback::new(move |_: ()| create_project_handler());
+    let load_project_for_upload=load_project.clone();
+    let on_file_change=move|ev:leptos::ev::Event|{let input=event_target::<web_sys::HtmlInputElement>(&ev);let Some(file)=input.files().and_then(|files|files.get(0))else{return};input.set_value("");let project_id=selected_project.get();if project_id.is_empty(){notice.set("Select or create a project before uploading.".to_owned());return;}let token=csrf.get();let name=file.name();let size=file.size() as i64;let load_project=load_project_for_upload.clone();notice.set(format!("Uploading {} ({})...",name,format_bytes(size)));ayra_action.set(format!("Uploading {}",name));spawn_local(async move{match upload_file_api(&project_id,&file,&token).await{Ok(metadata)=>{let short=metadata.sha256.chars().take(12).collect::<String>();let message=format!("Uploaded {} (sha256 {})",metadata.filename,short);notice.set(message.clone());push_event("SYSTEM",message);ayra_action.set("Idle".to_owned());load_project();},Err(message)=>{notice.set(message.clone());push_event("SYSTEM",message);ayra_action.set("Idle".to_owned());}}});};
     let open_file_picker=move||{if selected_project.get().is_empty(){notice.set("Select or create a project before uploading.".to_owned());return;}notice.set("Choose a file to upload. The Uploads API is live.".to_owned());if let Some(input)=web_sys::window().and_then(|w|w.document()).and_then(|d|d.get_element_by_id("development-file-input")).and_then(|e|e.dyn_into::<web_sys::HtmlInputElement>().ok()){input.click();}else{notice.set("File picker unavailable.".to_owned());}};
 
     let read_file=move|file:DevelopmentFileEntry|{let project_id=selected_project.get();let file_id=file.id.clone();let limit=if file.size_bytes<=65_536{file.size_bytes.max(1) as usize}else{64};spawn_local(async move{let url=format!("/api/development/projects/{project_id}/files/{file_id}/content?offset=0&limit={limit}");match api::<DevelopmentFileContentResponse>("GET",&url,None,None).await{Ok((_,value))=>{let message=if value.encoding=="text"{format!("Read {} ({} bytes)",value.filename,value.bytes_read)}else{format!("Read {} ({} bytes, sha256 {}, first chunk {})",value.filename,value.size_bytes,value.sha256.chars().take(12).collect::<String>(),value.preview.chars().take(128).collect::<String>())};preview.set(Some(value));notice.set(message.clone());push_event("SYSTEM",message);},Err(message)=>notice.set(message)}});};
@@ -2580,15 +2815,96 @@ fn task_status_class(status: &str) -> &'static str {
     let queue_task_callback=Callback::new(move |_: ()| queue_task());
     let show_notice=move|message:&'static str|notice.set(message.to_owned());
     let open_file_picker_for_sidebar=open_file_picker.clone();
-    let groups=[("Factory",&["Pipeline","Templates","Runs"]),("Browser AI",&["Sessions","Automation","Browser health"]),("Code & Files",&["Explorer","Editor","Uploads"]),("Git",&["Status","Branches","History"]),("Build & Security",&["Build","Tests","Security"]),("Deploy & Monitor",&["Deploy","Logs","Metrics"]),("Memory/Skills",&["Memory","Skills","Context"]),("Integrations",&["GitHub","Cloudflare","Keys"]),("Settings",&["Workspace","Security","Preferences"])];
+    let groups: [(&str, &[&str]); 9] = [
+        ("Factory", &["Pipeline", "Templates", "Runs"]),
+        ("Browser AI", &["Sessions", "Automation", "Browser health"]),
+        ("Code & Files", &["Explorer", "Editor", "Uploads"]),
+        ("Git", &["Status", "Branches", "History"]),
+        ("Build & Tests", &["Build", "Tests"]),
+        ("Deploy & Monitor", &["Deploy", "Logs", "Metrics"]),
+        ("Memory/Skills", &["Memory", "Skills", "Context"]),
+        ("Integrations & Leads", &["GitHub", "Cloudflare", "Keys", "Influencers"]),
+        ("Settings", &["Workspace", "Cybersecurity", "Preferences"]),
+    ];
 
     view! {
         <div class="development-workspace" on:keydown=move|event|{if event.key()=="Escape"{active_tool.set(String::new());}}>
             <button type="button" class="development-mobile-nav-toggle" aria-label="Open Development navigation" on:click=move |_| { if let Some(w)=web_sys::window(){ if let Some(d)=w.document(){ if let Some(app)=d.query_selector(".development-workspace").ok().flatten(){ let _=app.class_list().toggle("sidebar-open"); } } } }>"☰"</button>
-            <aside class="development-sidebar" aria-label="Development navigation"><div class="development-brand"><span class="brand-mark">"DV"</span><div><strong>"SOFTWARE VALA"</strong><span>"Development #3"</span></div></div><nav class="dev-groups">{groups.into_iter().map(|(title,items)|view!{<details class="dev-group"><summary><span>{title}</span><span class="chevron">"⌄"</span></summary><div class="dev-group-items">{items.iter().map(|item|{let label=*item;let open_file_picker=open_file_picker_for_sidebar.clone();view!{<button type="button" on:click=move |_|{if label=="Uploads"{open_file_picker();}else{show_notice("Not implemented yet (next step)");}}>{label}</button>}}).collect_view()}</div></details>}).collect_view()}</nav><div class="dev-sidebar-footer"><a href="/">"← Control Center"</a><span><i class="status-dot success"></i>"Session active"</span></div></aside>
-            <main class="development-center" aria-label="Development workspace"><div class="search-strip" aria-label="AYRA search display"><span>"Ask AYRA or enter a website URL..."</span><button type="button" class="icon-button grid-button" title="Browser sessions" aria-label="Open browser sessions" on:click=move |_|browser_open.update(|v|*v=!*v)>"⌗"</button><Show when=move||browser_open.get() fallback=||()><div class="browser-popover" role="dialog" aria-label="Browser sessions"><strong>"Browser sessions (0)"</strong><p>"No active browser session."</p><button type="button" on:click=move |_|browser_open.set(false)>"Close"</button></div></Show></div><div class="status-strip" role="status"><span class="status-dot success"></span><span>{move||format!("AYRA action: {}",ayra_action.get())}</span><small>{move || engine_label.get()}</small></div><section class="browser-grid" aria-label="Browser slots">{(1..=5).map(|index|view!{<article class="browser-slot"><span>{format!("Browser {index}")}</span><small>"Empty"</small></article>}).collect_view()}</section><div class="browser-empty"><strong>"No active browser session."</strong><p>"AYRA's live browser pages will appear here when connected."</p></div><button type="button" class="secondary-button explorer-toggle" on:click=move |_|explorer_open.update(|v|*v=!*v)>"Open repository explorer"</button><Show when=move||explorer_open.get() fallback=||()><section class="explorer-panel"><span class="eyebrow">"PROJECT FILES"</span>{move||if files.get().is_empty(){view!{<p>"No uploaded files yet."</p>}.into_any()}else{files.get().into_iter().map(|file|{let file_for_read=file.clone();view!{<button type="button" class="file-row" on:click=move |_|read_file(file_for_read.clone())><strong>{file.filename.clone()}</strong><span>{format_bytes(file.size_bytes)}</span><small>{file.sha256.chars().take(12).collect::<String>()}</small></button>}}).collect_view().into_any()}}<Show when=move||preview.get().is_some() fallback=||()>{move||preview.get().map(|value|view!{<div class="file-preview"><strong>{value.filename}</strong><small>{format!("{} bytes • {} • {}",value.size_bytes,value.sha256,value.encoding)}</small><pre>{value.preview}</pre></div>})}</Show></section></Show><p class="dev-notice" role="status">{move||notice.get()}</p></main>
+            <aside class="development-sidebar" aria-label="Development navigation">
+                <div class="development-brand"><span class="brand-mark">"DV"</span><div><strong>"SOFTWARE VALA"</strong><span>"Development"</span></div></div>
+                <nav class="dev-groups">
+                    {groups.into_iter().map(|(title, items)| {
+                        view! {
+                            <details class="dev-group">
+                                <summary><span>{title}</span><span class="chevron">"⌄"</span></summary>
+                                <div class="dev-group-items">
+                                    {items.iter().map(|item| {
+                                        let label = *item;
+                                        let target = match (title, label) {
+                                            ("Factory", _) => Some("/factory"),
+                                            ("Browser AI", _) => Some("/browser-ai"),
+                                            ("Git", _) => Some("/git"),
+                                            ("Deploy & Monitor", _) => Some("/deploy"),
+                                            (_, "Security") | (_, "Cybersecurity") => Some("/cybersecurity"),
+                                            (_, "Influencers") => Some("/influencers"),
+                                            _ => None,
+                                        };
+                                        let open_file_picker = open_file_picker_for_sidebar.clone();
+                                        let click = move |_| {
+                                            if label == "Uploads" {
+                                                open_file_picker();
+                                            } else if label == "Keys" {
+                                                active_tool.set("key".to_owned());
+                                                spawn_local(async move {
+                                                    match api::<Vec<AyraKeyEntry>>("GET", "/api/development/keys", None, None).await {
+                                                        Ok((_, items)) => keys.set(items),
+                                                        Err(_) => notice.set("Key Vault is unavailable.".to_owned()),
+                                                    }
+                                                });
+                                            } else if let Some(path) = target {
+                                                if let Some(window) = web_sys::window() { let _ = window.location().set_href(path); }
+                                            } else {
+                                                show_notice("This section is not connected.");
+                                            }
+                                        };
+                                        view! { <button type="button" on:click=click>{label}</button> }
+                                    }).collect_view()}
+                                </div>
+                            </details>
+                        }
+                    }).collect_view()}
+                </nav>
+                <div class="dev-sidebar-footer"><a href="/">"← Control Center"</a><span><i class="status-dot success"></i>"Session active"</span></div>
+            </aside>
+            <main class="development-center" aria-label="Development workspace">
+                <div class="status-strip" role="status">
+                    <span class=move||if ayra_action.get()=="Thinking"||ayra_action.get()=="Replying live"{"status-dot active"}else{"status-dot success"}></span>
+                    <span class:thinking=move||ayra_action.get()=="Thinking"||ayra_action.get()=="Replying live">{move||format!("AYRA · {}",ayra_action.get())}</span>
+                    <small>{move||browser_runtime.get().map(|status|(if status.runtime_installed{"Browser ready"}else{"Browser unavailable"}).to_owned()).unwrap_or_else(||"Checking browser".to_owned())}</small>
+                    <button type="button" class="icon-button grid-button" title="Browser sessions" aria-label="Open browser sessions" on:click=move |_|browser_open.update(|v|*v=!*v)>"⌗"</button>
+                    <Show when=move||browser_open.get() fallback=||()>
+                        <div class="browser-popover" role="dialog" aria-label="Browser status">
+                            <strong>"Browser status"</strong>
+                            <p>{move||browser_runtime.get().map(|status|status.note).unwrap_or_else(||"Checking browser runtime.".to_owned())}</p>
+                            <button type="button" on:click=move |_|browser_open.set(false)>"Close"</button>
+                        </div>
+                    </Show>
+                </div>
+                <div class="browser-empty" role="status"><span>{move||browser_runtime.get().map(|status|(if status.runtime_installed{"No active browser session"}else{"Browser runtime unavailable"}).to_owned()).unwrap_or_else(||"Checking browser runtime".to_owned())}</span></div>
+                <button type="button" class="secondary-button explorer-toggle" on:click=move |_|explorer_open.update(|v|*v=!*v)>"Open repository explorer"</button>
+                <Show when=move||explorer_open.get() fallback=||()>
+                    <section class="explorer-panel">
+                        <span class="eyebrow">"PROJECT FILES"</span>
+                        {move||if files.get().is_empty(){view!{<p>"No uploaded files yet."</p>}.into_any()}else{files.get().into_iter().map(|file|{let file_for_read=file.clone();view!{<button type="button" class="file-row" on:click=move |_|read_file(file_for_read.clone())><strong>{file.filename.clone()}</strong><span>{format_bytes(file.size_bytes)}</span><small>{file.sha256.chars().take(12).collect::<String>()}</small></button>}}).collect_view().into_any()}}
+                        <Show when=move||preview.get().is_some() fallback=||()>
+                            {move||preview.get().map(|value|view!{<div class="file-preview"><strong>{value.filename}</strong><small>{format!("{} bytes · {}",value.size_bytes,value.encoding)}</small><pre>{value.preview}</pre></div>})}
+                        </Show>
+                    </section>
+                </Show>
+                <p class="dev-notice" role="status">{move||notice.get()}</p>
+            </main>
             <button type="button" class="mobile-ayra-toggle" aria-label="Open AYRA panel" on:click=move |_| { if let Some(w)=web_sys::window(){ if let Some(d)=w.document(){ if let Some(p)=d.query_selector(".shared-ayra-panel,.ayra-panel").ok().flatten(){ let _=p.class_list().toggle("ayra-open"); } } } }>"AYRA"</button>
-            <aside class="ayra-panel" aria-label="AYRA panel" on:keydown=move|ev|{if ev.key()=="Escape"{active_tool.set(String::new());}}><Show when=move||!active_tool.get().is_empty() fallback=||()><div class="drawer-scrim" role="presentation" on:click=move |_|active_tool.set(String::new())></div></Show>
+            <aside class="ayra-panel" aria-label="AYRA panel" data-state=move||ayra_state.get().to_ascii_lowercase() on:keydown=move|ev|{if ev.key()=="Escape"{active_tool.set(String::new());}}><Show when=move||!active_tool.get().is_empty() fallback=||()><div class="drawer-scrim" role="presentation" on:click=move |_|active_tool.set(String::new())></div></Show>
                 <section class="ayra-panel-top">
                     <AyraAvatarVideo class="ayra-development-video" state=ayra_state mouth_pulse/>
                     <span class="ayra-avatar-nameplate" aria-label="AYRA">"AYRA"</span>
@@ -2649,9 +2965,9 @@ fn task_status_class(status: &str) -> &'static str {
                 </Show>
                 <Show when=move||active_tool.get()=="mic" fallback=||()><div class="ayra-inline-tool" role="dialog" aria-modal="true"><div class="ayra-inline-tool-head"><strong>"MIC / SPEAKER"</strong><button type="button" aria-label="Close" on:click=move |_|active_tool.set(String::new())>"×"</button></div><p>{move||if ayra_state.get()=="listening"{"Listening — speak now."}else if ayra_state.get()=="speaking"{"Speaking reply via browser."}else{"Idle — tap Mic to listen or AYRA reply will speak when available."}}</p><label class="ayra-inline-toggle"><input type="checkbox" aria-label="Mute spoken replies" prop:checked=move||voice_muted.get() on:change=move|event|{let muted=event_target::<web_sys::HtmlInputElement>(&event).checked();voice_muted.set(muted);if let Some(storage)=web_sys::window().and_then(|window|window.local_storage().ok().flatten()){let _=storage.set_item("ayra_voice_muted",if muted{"true"}else{"false"});}}/>"Mute spoken replies"</label><small>"Browser voice support is real; no fake audio state."</small></div></Show>
                 <section class="ayra-panel-output">
-                    <div class="agent-output-heading"><span>"AGENT OUTPUT"</span><small>"SYSTEM"</small></div>
+                    <div class="agent-output-heading"><span>"AGENT OUTPUT"</span></div>
                     {move||{
-                        let mut history=messages.get().into_iter().take(20).collect::<Vec<_>>();
+                        let mut history=messages.get().into_iter().take(8).collect::<Vec<_>>();
                         history.reverse();
                         let system_events=events.get();
                         if history.is_empty()&&system_events.is_empty()&&streaming_reply.get().is_empty(){
@@ -2664,11 +2980,10 @@ fn task_status_class(status: &str) -> &'static str {
                         }else{
                             view!{
                                 {history.into_iter().map(|message|{
-                                    let state=if let Some(task_id)=message.task_id.as_deref(){format!("Message state: {}; task id: {}",message.state,task_id)}else{format!("Message state: {}",message.state)};
                                     let created_at=message.created_at.clone();
                                     view!{
-                                        <div class="system-event"><span>"USER"</span><p>{message.user_text}</p><small>{created_at.clone()}</small></div>
-                                        <div class="system-event"><span>"AYRA"</span><p>{message.reply_text}</p><small>{format!("{} · {}",state,created_at)}</small></div>
+                                        <div class="system-event"><span>"YOU"</span><p>{message.user_text}</p></div>
+                                        <div class="system-event"><span>"AYRA"</span><p>{message.reply_text}</p><small>{created_at}</small></div>
                                     }
                                 }).collect_view()}
                                 {system_events.into_iter().map(|event|view!{<div class="system-event"><span>{event.kind}</span><p>{event.text}</p><small>{event.timestamp}</small></div>}).collect_view()}
@@ -2680,9 +2995,9 @@ fn task_status_class(status: &str) -> &'static str {
                     </Show>
                 </section>
                 <section class="ayra-panel-command ayra-composer-card">
-                    <div class="ayra-context-bar"><button type="button" title="Attach file" on:click=move |_|open_file_picker()>"+"</button><span>"🌐"</span><strong>"SOFTWARE VALA — Development #3"</strong><select aria-label="Project selector" prop:value=move||selected_project.get() on:change=move|ev|{let value=event_target_value(&ev);if value=="__create__"{project_create_open.set(true);}else{selected_project.set(value.clone());messages.set(Vec::new());events.set(Vec::new());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_selected_project",&value);}load_project();}}><option value="">"Project"</option>{move||projects.get().into_iter().map(|project|view!{<option value={project.id.clone()}>{project.name}</option>}).collect_view()}<option value="__create__">"Create project…"</option></select></div>
+                    <div class="ayra-context-bar"><select aria-label="Project selector" prop:value=move||selected_project.get() on:change=move|ev|{let value=event_target_value(&ev);if value=="__create__"{project_create_open.set(true);}else{selected_project.set(value.clone());messages.set(Vec::new());events.set(Vec::new());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_selected_project",&value);}load_project();}}><option value="">"Project"</option>{move||projects.get().into_iter().map(|project|view!{<option value={project.id.clone()}>{project.name}</option>}).collect_view()}<option value="__create__">"Create project…"</option></select></div>
                     <textarea id="ayra-task-input" class="ayra-composer-input" aria-label="Message AYRA" on:focus=move |_|voice_target.set("composer".to_owned()) placeholder="Message AYRA..." prop:value=move||task_title.get() on:input=move|ev|task_title.set(event_target_value(&ev)) on:keydown=move|ev|{if ev.key()=="Enter"&&!ev.shift_key(){ev.prevent_default();queue_task_callback.run(());}}></textarea>
-                    <div class="ayra-composer-toolbar"><button type="button" title="Attach file" on:click=move |_|open_file_picker()>"+"</button><button type="button" title="Brain" on:click=move |_|notice.set(engine_label.get())>"🧠"</button><button type="button" title="Media" on:click=move |_|show_notice("Media attach is not implemented yet")>"▧"</button><button type="button" title="Browser" on:click=move |_|browser_open.update(|v|*v=!*v)>"⊞"</button><button type="button" title="Mic" on:click=move |_|start_voice()>"🎙"</button><button type="button" title="Zip export" on:click=export_zip>"ZIP"</button><button type="button" class="send-button" title="Send or stop" on:click=move |_|queue_task_callback.run(())>"Send"</button></div>
+                    <div class="ayra-composer-toolbar"><button type="button" title="Attach file" aria-label="Attach file" on:click=move |_|open_file_picker()>"+"</button><button type="button" title="Mic" aria-label="Microphone" on:click=move |_|start_voice()>"🎙"</button><button type="button" title="Zip export" aria-label="Export project ZIP" on:click=export_zip>"ZIP"</button><button type="button" class="send-button" title="Send or stop" on:click=move |_|queue_task_callback.run(())>"Send"</button></div>
                     <Show when=move||project_create_open.get() fallback=||()><div class="project-create"><input aria-label="New project name" prop:value=move||new_project_name.get() on:input=move|ev|new_project_name.set(event_target_value(&ev))/><button type="button" on:click=move|_|create_project_callback.run(())>"Create"</button></div></Show>
                     <input id="development-file-input" class="hidden-file-input" type="file" on:change=on_file_change/>
                 </section>

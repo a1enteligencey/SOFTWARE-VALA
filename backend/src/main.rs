@@ -8,6 +8,8 @@ mod agent;
 mod panel;
 mod portals;
 mod operations;
+mod security;
+mod influencers;
 mod state;
 mod task_runner;
 

@@ -128,6 +128,79 @@ pub struct DeployLogsResponse { pub available: bool, pub lines: Vec<String>, pub
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RollbackInfoResponse { pub backups: Vec<String>, pub note: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HttpsCertificateStatus {
+    pub domain: String,
+    pub status: String,
+    pub expires_at: Option<String>,
+    pub days_remaining: Option<i64>,
+    pub note: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SecurityStatusResponse {
+    pub https: HttpsCertificateStatus,
+    pub backend_health: String,
+    pub database_health: String,
+    pub failed_logins_24h: i64,
+    pub vault_configured: bool,
+    pub waf_status: String,
+    pub ids_status: String,
+    pub semgrep_status: String,
+    pub trivy_status: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SecurityAuditEvent {
+    pub id: String,
+    pub action: String,
+    pub actor_email: Option<String>,
+    pub result: String,
+    pub details: Option<String>,
+    pub created_at: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SecurityAuditPage {
+    pub events: Vec<SecurityAuditEvent>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FailedLoginPage {
+    pub events: Vec<SecurityAuditEvent>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InfluencerEntry {
+    pub id: String,
+    pub tenant_id: Option<String>,
+    pub name: String,
+    pub platform: String,
+    pub handle: String,
+    pub status: String,
+    pub created_at: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateInfluencerRequest {
+    pub name: String,
+    pub platform: String,
+    pub handle: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InfluencerLeadEntry {
+    pub id: String,
+    pub influencer_id: String,
+    pub tenant_id: Option<String>,
+    pub source_note: String,
+    pub status: String,
+    pub created_at: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateInfluencerLeadRequest {
+    pub influencer_id: String,
+    pub source_note: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UserEntry { pub id: String, pub email: String, pub role: String, pub tenant_id: Option<String>, pub status: String, pub created_at: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateUserRequest { pub email: String, pub password: String, pub role: String, pub tenant_id: Option<String> }

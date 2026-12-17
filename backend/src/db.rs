@@ -123,6 +123,30 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     )
         .execute(db).await?;
     sqlx::query(
+        "CREATE TABLE IF NOT EXISTS influencers (
+            id TEXT PRIMARY KEY,
+            tenant_id TEXT REFERENCES tenants(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            handle TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','pending')),
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_influencers_tenant_created ON influencers(tenant_id,created_at DESC);
+        CREATE TABLE IF NOT EXISTS influencer_leads (
+            id TEXT PRIMARY KEY,
+            influencer_id TEXT NOT NULL REFERENCES influencers(id) ON DELETE CASCADE,
+            tenant_id TEXT REFERENCES tenants(id) ON DELETE CASCADE,
+            source_note TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'new',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_influencer_leads_tenant_created ON influencer_leads(tenant_id,created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_influencer_leads_influencer ON influencer_leads(influencer_id,created_at DESC);",
+    )
+    .execute(db)
+    .await?;
+    sqlx::query(
         "UPDATE users SET tenant_id=( \
             SELECT t.id FROM tenants t WHERE lower(t.owner_email)=lower(users.email) AND t.type=users.role \
          ) WHERE tenant_id IS NULL AND role IN ('reseller','franchise','client') AND \
