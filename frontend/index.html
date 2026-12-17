@@ -10,62 +10,9 @@
   <link data-trunk rel="copy-file" href="ayra-demo.mp4">
   <link data-trunk rel="copy-file" href="ayra-portrait.jpg">
   <link data-trunk rel="copy-file" href="ayra-portrait.png">
+  <link data-trunk rel="copy-file" href="avatar-motion.js">
   <link data-trunk rel="rust" data-wasm-opt="0" href="Cargo.toml">
+  <script type="module" src="/avatar-motion.js?v=phase3g-h"></script>
 </head>
-<body><script>
-(function(){
-  var motion=window.matchMedia('(prefers-reduced-motion: reduce)');
-  var blinkTimers=new WeakMap();
-  var avatarStages=new Set();
-  function clearBlink(stage){
-    var timer=blinkTimers.get(stage);
-    if(timer){clearTimeout(timer);blinkTimers.delete(stage);}
-    stage.classList.remove('is-blinking');
-  }
-  function scheduleBlink(stage){
-    if(motion.matches || document.hidden){clearBlink(stage);return;}
-    if(blinkTimers.has(stage))return;
-    var timer=setTimeout(function(){
-      blinkTimers.delete(stage);
-      if(motion.matches || document.hidden)return;
-      stage.classList.add('is-blinking');
-      setTimeout(function(){stage.classList.remove('is-blinking');},120);
-      scheduleBlink(stage);
-    },3000+Math.random()*4000);
-    blinkTimers.set(stage,timer);
-  }
-  function syncAvatarMotion(){
-    document.querySelectorAll('.ayra-avatar-stage').forEach(function(stage){
-      avatarStages.add(stage);
-    });
-    avatarStages.forEach(function(stage){
-      if(!document.documentElement.contains(stage)){
-        clearBlink(stage);
-        avatarStages.delete(stage);
-      }else if(motion.matches || document.hidden){
-        clearBlink(stage);
-      }else{
-        scheduleBlink(stage);
-      }
-    });
-  }
-  function syncAyraVideos(){
-    var reduce=motion.matches;
-    var hidden=document.hidden;
-    document.querySelectorAll('video.ayra-avatar-video').forEach(function(v){
-      if(v.dataset.staticAvatar==='true'){v.pause();return;}
-      if(reduce || hidden){v.pause();}else if(v.paused){var p=v.play();if(p&&p.catch)p.catch(function(){});}
-    });
-  }
-  function syncMotion(){syncAyraVideos();syncAvatarMotion();}
-  document.addEventListener('visibilitychange',syncMotion);
-  motion.addEventListener && motion.addEventListener('change',syncMotion);
-  if('IntersectionObserver' in window){
-    var observer=new IntersectionObserver(function(entries){entries.forEach(function(entry){var v=entry.target;if(entry.isIntersecting){syncAyraVideos();}else{v.pause();}});},{threshold:.25});
-    function attach(){document.querySelectorAll('video.ayra-avatar-video').forEach(function(v){if(!v.__ayraObserved){observer.observe(v);v.__ayraObserved=true;}});syncAvatarMotion();}
-    document.addEventListener('DOMContentLoaded',function(){attach();syncMotion();});
-    new MutationObserver(attach).observe(document.documentElement,{childList:true,subtree:true});
-  }else{document.addEventListener('DOMContentLoaded',syncMotion);}
-})();
-</script></body>
+<body></body>
 </html>

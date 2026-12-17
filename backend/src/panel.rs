@@ -5,17 +5,20 @@ use base64::{engine::general_purpose::STANDARD,Engine};
 use chacha20poly1305::{aead::{Aead,KeyInit},ChaCha20Poly1305,Key,Nonce};
 use chrono::{NaiveTime, Utc};
 use rand::RngCore;
-use serde::Deserialize;
+use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use sqlx::FromRow;
 use uuid::Uuid;
 use std::sync::OnceLock;
+use std::io::Write;
 use tokio::sync::Mutex;
 
 fn api_error(status:StatusCode,message:&str)->(StatusCode,Json<ApiError>){(status,Json(ApiError{error:message.to_owned()}))}
 fn now()->String{Utc::now().to_rfc3339()}
 const VAULT_DISABLED_MESSAGE: &str =
     "Key Vault disabled — AYRA_VAULT_SECRET not configured in /etc/ayraai/backend.env";
+const RHUBARB_HOME: &str = "/opt/ayraai-tools/rhubarb-1.14.0/Rhubarb-Lip-Sync-1.14.0-Linux";
+const RHUBARB_EXECUTABLE: &str = "/opt/ayraai-tools/rhubarb-1.14.0/Rhubarb-Lip-Sync-1.14.0-Linux/rhubarb";
 
 fn vault_cipher() -> Result<ChaCha20Poly1305, ()> {
     let secret = std::env::var("AYRA_VAULT_SECRET")
@@ -437,6 +440,134 @@ struct VoiceTtsRequest {
     lang: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+struct RhubarbMouthCue {
+    start: f64,
+    end: f64,
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RhubarbOutput {
+    #[serde(rename = "mouthCues")]
+    mouth_cues: Vec<RhubarbMouthCue>,
+}
+
+#[derive(Debug, Serialize)]
+struct VoiceTtsLipsyncResponse {
+    audio_base64: String,
+    mouth_cues: Vec<RhubarbMouthCue>,
+    engine: &'static str,
+}
+
+fn valid_rhubarb_cues(cues: &[RhubarbMouthCue]) -> bool {
+    !cues.is_empty()
+        && cues.len() <= 10_000
+        && cues.iter().all(|cue| {
+            cue.start.is_finite()
+                && cue.end.is_finite()
+                && cue.start >= 0.0
+                && cue.end > cue.start
+                && matches!(cue.value.as_str(), "A" | "B" | "C" | "D" | "E" | "F" | "X")
+        })
+}
+
+async fn synthesize_local_kokoro(
+    text: String,
+    lang: String,
+) -> Result<Vec<u8>, (StatusCode, Json<ApiError>)> {
+    static KOKORO: OnceLock<Box<dyn any_tts::TtsModel>> = OnceLock::new();
+    let model = KOKORO.get_or_init(|| {
+        let config = any_tts::TtsConfig::new(any_tts::ModelType::Kokoro)
+            .with_model_path(KOKORO_MODEL_DIR)
+            .with_device(any_tts::DeviceSelection::Cpu)
+            .with_dtype(any_tts::DType::F32);
+        any_tts::load_model(config).expect("validated Kokoro-82M model load")
+    });
+    let is_hindi = lang.trim().starts_with("hi");
+    let synth = tokio::task::spawn_blocking(move || {
+        let request = any_tts::SynthesisRequest::new(text)
+            .with_language(if is_hindi { "hi" } else { "en" })
+            .with_voice("af_heart");
+        model.synthesize(&request).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "TTS task failed"))?
+    .map_err(|error| {
+        tracing::error!(reason = %error, "local Kokoro synthesis failed");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "local TTS failed")
+    })?;
+    Ok(synth.get_wav())
+}
+
+async fn rhubarb_mouth_cues(
+    wav: &[u8],
+    text: &str,
+    lang: &str,
+) -> Result<Vec<RhubarbMouthCue>, (StatusCode, Json<ApiError>)> {
+    let mut audio_file = tempfile::Builder::new()
+        .prefix("ayra-rhubarb-")
+        .suffix(".wav")
+        .tempfile()
+        .map_err(|error| {
+            tracing::error!(reason = %error, "could not create private Rhubarb input");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "offline lip-sync input unavailable")
+        })?;
+    audio_file.write_all(wav).map_err(|error| {
+        tracing::error!(reason = %error, "could not write private Rhubarb audio");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "offline lip-sync audio unavailable")
+    })?;
+
+    let mut dialog_file = tempfile::Builder::new()
+        .prefix("ayra-rhubarb-")
+        .suffix(".txt")
+        .tempfile()
+        .map_err(|error| {
+            tracing::error!(reason = %error, "could not create private Rhubarb dialog");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "offline lip-sync dialog unavailable")
+        })?;
+    dialog_file.write_all(text.as_bytes()).map_err(|error| {
+        tracing::error!(reason = %error, "could not write private Rhubarb dialog");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "offline lip-sync dialog unavailable")
+    })?;
+
+    let recognizer = if lang.trim().starts_with("hi") {
+        "phonetic"
+    } else {
+        "pocketSphinx"
+    };
+    let output = tokio::process::Command::new(RHUBARB_EXECUTABLE)
+        .current_dir(RHUBARB_HOME)
+        .args(["-r", recognizer, "--extendedShapes", "X", "-f", "json", "-d"])
+        .arg(dialog_file.path())
+        .arg(audio_file.path())
+        .output()
+        .await
+        .map_err(|error| {
+            tracing::error!(reason = %error, "offline Rhubarb process could not start");
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "offline lip-sync engine unavailable")
+        })?;
+    if !output.status.success() {
+        tracing::error!(status = ?output.status.code(), "offline Rhubarb processing failed");
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "offline lip-sync processing failed",
+        ));
+    }
+
+    let result: RhubarbOutput = serde_json::from_slice(&output.stdout).map_err(|error| {
+        tracing::error!(reason = %error, "offline Rhubarb output was invalid");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "offline lip-sync output invalid")
+    })?;
+    if !valid_rhubarb_cues(&result.mouth_cues) {
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "offline lip-sync returned invalid mouth cues",
+        ));
+    }
+    Ok(result.mouth_cues)
+}
+
 async fn voice_tts(
     State(state): State<AppState>, headers: HeaderMap, Json(req): Json<VoiceTtsRequest>,
 ) -> Result<Response, (StatusCode, Json<ApiError>)> {
@@ -448,28 +579,8 @@ async fn voice_tts(
     if text.is_empty() || text.len() > 4000 {
         return Err(api_error(StatusCode::BAD_REQUEST, "text must be 1-4000 characters"));
     }
-
-    static KOKORO: OnceLock<Box<dyn any_tts::TtsModel>> = OnceLock::new();
-    let model = KOKORO.get_or_init(|| {
-        let config = any_tts::TtsConfig::new(any_tts::ModelType::Kokoro)
-            .with_model_path(KOKORO_MODEL_DIR)
-            .with_device(any_tts::DeviceSelection::Cpu)
-            .with_dtype(any_tts::DType::F32);
-        any_tts::load_model(config).expect("validated Kokoro-82M model load")
-    });
-
-    let lang_mode = req.lang.unwrap_or_else(|| "en".to_owned());
-    let is_hindi = lang_mode.trim().starts_with("hi");
-    let text = text.to_owned();
-    let synth = tokio::task::spawn_blocking(move || {
-        let request = any_tts::SynthesisRequest::new(text)
-            .with_language(if is_hindi { "hi" } else { "en" })
-            .with_voice("af_heart");
-        model.synthesize(&request).map_err(|error| error.to_string())
-    }).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "TTS task failed"))?
-      .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("local TTS failed: {error}")))?;
-
-    let wav = synth.get_wav();
+    let lang = req.lang.unwrap_or_else(|| "en".to_owned());
+    let wav = synthesize_local_kokoro(text.to_owned(), lang).await?;
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "audio/wav")
@@ -478,18 +589,46 @@ async fn voice_tts(
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "could not create audio response"))
 }
 
+async fn voice_tts_with_lipsync(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<VoiceTtsRequest>,
+) -> Result<Json<VoiceTtsLipsyncResponse>, (StatusCode, Json<ApiError>)> {
+    auth::require_admin(&state, &headers).await?;
+    if !auth::validate_csrf(&headers) {
+        return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
+    }
+    let text = req.text.trim();
+    if text.is_empty() || text.len() > 4000 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "text must be 1-4000 characters"));
+    }
+    let lang = req.lang.unwrap_or_else(|| "en".to_owned());
+    let wav = synthesize_local_kokoro(text.to_owned(), lang.clone()).await?;
+    let mouth_cues = rhubarb_mouth_cues(&wav, text, &lang).await?;
+    Ok(Json(VoiceTtsLipsyncResponse {
+        audio_base64: STANDARD.encode(wav),
+        mouth_cues,
+        engine: "local_any-tts_kokoro-82m+rhubarb-lip-sync-1.14.0",
+    }))
+}
+
 async fn voice_status(
     State(state): State<AppState>, headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
     auth::require_admin(&state, &headers).await?;
     let stt_readiness = model_readiness(&[std::path::PathBuf::from(WHISPER_TINY_MODEL)]);
     let tts_readiness = model_readiness(&kokoro_model_paths());
+    let lipsync_readiness = if std::path::Path::new(RHUBARB_EXECUTABLE).is_file() {
+        "ready"
+    } else {
+        "unavailable (Rhubarb binary missing)"
+    };
     let stt = if stt_readiness == "ready" { STT_ENGINE } else { stt_readiness.as_str() };
     let tts = if tts_readiness == "ready" { TTS_ENGINE } else { tts_readiness.as_str() };
     let llm = crate::ayra::llm_runtime_status().await;
     let note = format!(
-        "Local Marian OPUS-MT translation with oneDNN (CTranslate2 selects runtime compute type; {}); Whisper tiny: {}; Kokoro-82M: {}",
-        crate::ayra::TRANSLATION_LICENSE_NOTE, stt_readiness, tts_readiness,
+        "Local Marian OPUS-MT translation with oneDNN (CTranslate2 selects runtime compute type; {}); Whisper tiny: {}; Kokoro-82M: {}; offline Rhubarb lip-sync: {}",
+        crate::ayra::TRANSLATION_LICENSE_NOTE, stt_readiness, tts_readiness, lipsync_readiness,
     );
     Ok(Json(serde_json::json!({
         "stt": stt,
@@ -498,13 +637,14 @@ async fn voice_status(
         "backend_tts": tts,
         "stt_readiness": stt_readiness,
         "tts_readiness": tts_readiness,
+        "lipsync_readiness": lipsync_readiness,
         "translate": crate::ayra::translation_engine_status(),
         "translate_license": crate::ayra::TRANSLATION_LICENSE_NOTE,
         "llm_runtime": llm,
         "voice_listen": "browser_web_speech",
-        "voice_speak": "local_kokoro_audio_analysis_with_browser_fallback",
+        "voice_speak": "local_kokoro_rhubarb_viseme_sprites",
         "fallback_stt": "browser_web_speech",
-        "fallback_tts": "browser_speech_synthesis",
+        "fallback_tts": "none",
         "note": note
     })))
 }
@@ -555,7 +695,10 @@ pub fn router(state:AppState)->Router{
  .route("/api/development/projects/{project_id}/tasks/batch",post(batch_tasks))
  .route("/api/development/integrations/kaggle/status",get(kaggle_status))
  .route("/api/development/voice/status",get(voice_status))
- .route("/api/development/voice/stt",post(voice_stt)).route("/api/development/voice/tts",post(voice_tts)).with_state(state)
+ .route("/api/development/voice/stt",post(voice_stt))
+ .route("/api/development/voice/tts",post(voice_tts))
+ .route("/api/development/voice/tts/lipsync",post(voice_tts_with_lipsync))
+ .with_state(state)
 
 }
 #[cfg(test)]
@@ -644,7 +787,16 @@ mod tests {
         assert_eq!(status["stt"], status["backend_stt"]);
         assert_eq!(status["tts"], status["backend_tts"]);
         assert_eq!(status["fallback_stt"], "browser_web_speech");
-        assert_eq!(status["fallback_tts"], "browser_speech_synthesis");
+        assert_eq!(status["fallback_tts"], "none");
+        assert_eq!(status["voice_speak"], "local_kokoro_rhubarb_viseme_sprites");
+        assert_eq!(
+            status["lipsync_readiness"],
+            if std::path::Path::new(RHUBARB_EXECUTABLE).is_file() {
+                "ready"
+            } else {
+                "unavailable (Rhubarb binary missing)"
+            }
+        );
         assert!(!status.to_string().contains("NLLB"));
     }
 
@@ -658,6 +810,40 @@ mod tests {
         assert_eq!(model_readiness(&files), "ready");
         std::fs::write(&files[1], b"").unwrap();
         assert!(model_readiness(&files).contains("non-empty file"));
+    }
+
+    #[test]
+    fn rhubarb_cues_reject_empty_invalid_and_non_finite_data() {
+        assert!(!valid_rhubarb_cues(&[]));
+        assert!(valid_rhubarb_cues(&[
+            RhubarbMouthCue { start: 0.0, end: 0.12, value: "X".to_owned() },
+            RhubarbMouthCue { start: 0.12, end: 0.4, value: "D".to_owned() },
+        ]));
+        assert!(!valid_rhubarb_cues(&[
+            RhubarbMouthCue { start: 0.0, end: f64::NAN, value: "D".to_owned() },
+        ]));
+        assert!(!valid_rhubarb_cues(&[
+            RhubarbMouthCue { start: 0.0, end: 1.0, value: "invalid".to_owned() },
+        ]));
+    }
+
+    #[tokio::test]
+    async fn lipsync_endpoint_requires_admin_session_and_csrf() {
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(&root).await;
+        let body = r#"{"text":"Hello","lang":"en"}"#;
+        let unauthenticated = app::router(state.clone())
+            .oneshot(request(Method::POST, "/api/development/voice/tts/lipsync", None, true, body))
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+        let owner = seed_owner(&state, "owner@example.test").await;
+        let missing_csrf = app::router(state)
+            .oneshot(request(Method::POST, "/api/development/voice/tts/lipsync", Some(&owner), false, body))
+            .await
+            .unwrap();
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
     }
 
     #[test]

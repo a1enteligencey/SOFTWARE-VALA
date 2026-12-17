@@ -16,7 +16,7 @@ The first Super Admin is created once through `POST /api/auth/setup`. The server
 
 CEO status is determined from real probes. Its Ollama probe uses `AYRA_OLLAMA_URL` (the legacy `AYRAAI_OLLAMA_URL` name is also accepted); Ayra chat uses `AYRA_OLLAMA_URL` and `AYRA_OLLAMA_MODEL`. `AYRAAI_OPENHANDS_URL`, `AYRAAI_AGENT_ZERO_URL`, and `AYRAAI_BROWSER_URL` configure optional endpoints. Missing configuration is reported as `not_configured`; failed probes are `unavailable`.
 
-AYRA chat uses the configured local Ollama model by default. The authenticated `/api/development/projects/{project_id}/ayra/messages/stream` endpoint streams reply text over SSE and persists the completed conversation using the existing session and CSRF checks. Queued tasks are not executed by chat.
+AYRA chat uses the configured local Ollama model by default. The authenticated `/api/development/projects/{project_id}/ayra/messages/stream` endpoint returns the completed reply as an SSE delta followed by the final response, then persists the conversation using the existing session and CSRF checks. Queued tasks are not executed by chat.
 
 ## Ayra Avatar Agent
 
@@ -56,6 +56,14 @@ cargo check -p ayraai-frontend --target wasm32-unknown-unknown
 cargo build --release -p ayraai-backend
 cd frontend && trunk build --release --no-sri
 ```
+
+## Kaggle GPU experiments
+
+`kaggle/ayra_gpu_benchmark.ipynb` evaluates 4-bit Qwen2.5 3B/7B latency and
+synthetic Hindi/Hinglish response quality on an available Kaggle GPU. It exports
+metrics only and does not send production conversations or switch AYRA's live
+provider. See [`kaggle/README.md`](./kaggle/README.md) for the workflow and
+Kaggle's GPU/session limitations.
 
 ## Runtime
 

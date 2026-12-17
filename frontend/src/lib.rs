@@ -1,13 +1,13 @@
 use ayraai_shared::*;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde_json::json;
-use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::de::DeserializeOwned;
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 use wasm_bindgen::{closure::Closure, JsCast};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{AnalyserNode, AudioContext, Headers, HtmlAudioElement, HtmlElement, HtmlMediaElement, HtmlVideoElement, MediaStream, Request, RequestCredentials, RequestInit, RequestMode, Response, RtcConfiguration, RtcPeerConnection, RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent};
+use web_sys::{Headers, HtmlVideoElement, MediaStream, Request, RequestCredentials, RequestInit, RequestMode, Response, RtcConfiguration, RtcPeerConnection, RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent};
 
 #[derive(Clone, Copy, PartialEq)] enum Screen { Loading, Setup, Login, App }
 
@@ -15,29 +15,45 @@ thread_local! {
     static LIVE_PEER: RefCell<Option<RtcPeerConnection>> = const { RefCell::new(None) };
     static LIVE_TRACK_HANDLER: RefCell<Option<Closure<dyn FnMut(RtcTrackEvent)>>> = const { RefCell::new(None) };
     static LIVE_ICE_HANDLER: RefCell<Option<Closure<dyn FnMut(RtcPeerConnectionIceEvent)>>> = const { RefCell::new(None) };
-    static UNLOCKED_AUDIO_CONTEXT: RefCell<Option<AudioContext>> = const { RefCell::new(None) };
     static TASK_POLL_HANDLERS: RefCell<HashMap<i32, Closure<dyn FnMut()>>> = RefCell::new(HashMap::new());
-    static BLINK_HANDLERS: RefCell<HashMap<i32, Closure<dyn FnMut()>>> = RefCell::new(HashMap::new());
 }
 
 fn prime_audio_context(notice: RwSignal<String>) {
-    let context = UNLOCKED_AUDIO_CONTEXT.with(|slot| slot.borrow().clone())
-        .or_else(|| AudioContext::new().ok());
-    let Some(context) = context else {
-        notice.set("Browser audio is unavailable; AYRA will use speech fallback.".to_owned());
+    let Some(window) = web_sys::window() else {
+        notice.set("Browser audio is unavailable; AYRA cannot play a spoken reply.".to_owned());
         return;
     };
-    let resume = match context.resume() {
-        Ok(resume) => resume,
-        Err(_) => {
-            notice.set("Browser audio could not be activated; AYRA will use speech fallback.".to_owned());
+    let manager = match js_sys::Reflect::get(window.as_ref(), &"ayraPortraitAvatar".into()) {
+        Ok(manager) if !manager.is_undefined() => manager,
+        _ => {
+            notice.set("AYRA portrait audio is unavailable.".to_owned());
             return;
         }
     };
-    UNLOCKED_AUDIO_CONTEXT.with(|slot| *slot.borrow_mut() = Some(context));
+    let resume = match js_sys::Reflect::get(&manager, &"resumeAudio".into())
+        .ok()
+        .and_then(|value| value.dyn_into::<js_sys::Function>().ok())
+    {
+        Some(resume) => resume,
+        None => {
+            notice.set("AYRA portrait audio could not be activated.".to_owned());
+            return;
+        }
+    };
+    let promise = match resume
+        .call0(&manager)
+        .ok()
+        .and_then(|value| value.dyn_into::<js_sys::Promise>().ok())
+    {
+        Some(promise) => promise,
+        None => {
+            notice.set("AYRA portrait audio could not be activated.".to_owned());
+            return;
+        }
+    };
     spawn_local(async move {
-        if JsFuture::from(resume).await.is_err() {
-            notice.set("Browser audio could not be activated; AYRA will use speech fallback.".to_owned());
+        if JsFuture::from(promise).await.is_err() {
+            notice.set("AYRA portrait audio could not be activated.".to_owned());
         }
     });
 }
@@ -653,59 +669,70 @@ fn TenantsPage(csrf: RwSignal<String>) -> impl IntoView {
 }
 
 #[component]
+fn AyraMouthSprite() -> impl IntoView {
+    view! {
+        <svg class="ayra-avatar-mouth-sprite" viewBox="0 0 100 48" aria-hidden="true" focusable="false">
+            <g data-mouth-frame="X">
+                <path d="M12 24 C25 17 38 17 50 21 C62 17 75 17 88 24 C75 31 63 34 50 34 C37 34 25 31 12 24Z" fill="#b45e6b" stroke="#7a3945" stroke-width="2"/>
+            </g>
+            <g data-mouth-frame="A">
+                <path d="M10 22 C25 16 38 17 50 21 C62 17 75 16 90 22 C76 28 63 30 50 30 C37 30 24 28 10 22Z" fill="#9d4c5a" stroke="#6b303d" stroke-width="2"/>
+            </g>
+            <g data-mouth-frame="B">
+                <path d="M12 20 C27 15 39 16 50 19 C61 16 73 15 88 20 C77 30 64 32 50 32 C36 32 23 30 12 20Z" fill="#4a2029" stroke="#713441" stroke-width="2"/>
+                <path d="M24 21 C34 18 42 19 50 21 C58 19 66 18 76 21 L72 25 C63 23 57 23 50 25 C43 23 37 23 28 25Z" fill="#f3d9d7"/>
+            </g>
+            <g data-mouth-frame="C">
+                <path d="M17 17 C30 12 41 13 50 16 C59 13 70 12 83 17 C80 32 68 39 50 40 C32 39 20 32 17 17Z" fill="#35141d" stroke="#8c4653" stroke-width="3"/>
+                <path d="M26 19 C36 16 43 17 50 19 C57 17 64 16 74 19 L70 25 C62 23 56 23 50 25 C44 23 38 23 30 25Z" fill="#f1d4d1"/>
+                <path d="M35 32 Q50 36 65 32 Q58 39 50 39 Q42 39 35 32Z" fill="#a84f5b"/>
+            </g>
+            <g data-mouth-frame="D">
+                <path d="M20 11 C33 7 42 8 50 11 C58 8 67 7 80 11 C81 31 69 44 50 45 C31 44 19 31 20 11Z" fill="#2b1018" stroke="#8b4552" stroke-width="3"/>
+                <path d="M29 14 C38 11 44 12 50 14 C56 12 62 11 71 14 L68 22 C61 20 56 20 50 22 C44 20 39 20 32 22Z" fill="#f4dcda"/>
+                <path d="M34 34 Q50 40 66 34 Q60 44 50 44 Q40 44 34 34Z" fill="#a94856"/>
+            </g>
+            <g data-mouth-frame="E">
+                <path d="M25 14 C35 10 43 11 50 14 C57 11 65 10 75 14 C76 29 66 38 50 39 C34 38 24 29 25 14Z" fill="#35141d" stroke="#8c4653" stroke-width="3"/>
+                <path d="M35 17 C41 15 46 16 50 17 C54 16 59 15 65 17 L63 23 C58 21 54 21 50 23 C46 21 42 21 37 23Z" fill="#f1d4d1"/>
+                <path d="M38 32 Q50 36 62 32 Q57 38 50 38 Q43 38 38 32Z" fill="#a84f5b"/>
+            </g>
+            <g data-mouth-frame="F">
+                <path d="M22 18 C31 13 42 13 50 17 C58 13 69 13 78 18 C75 31 65 37 50 38 C35 37 25 31 22 18Z" fill="#4a1c27" stroke="#8c4653" stroke-width="3"/>
+                <path d="M32 20 C39 16 45 16 50 19 C55 16 61 16 68 20 C63 25 57 27 50 27 C43 27 37 25 32 20Z" fill="#a84f5b"/>
+            </g>
+        </svg>
+    }
+}
+
+#[component]
 fn AyraAvatarVideo(
     class: &'static str,
     state: RwSignal<String>,
     mouth_pulse: RwSignal<bool>,
 ) -> impl IntoView {
-    let blinking = RwSignal::new(false);
-    if let Some(window) = web_sys::window() {
-        let next_blink = Rc::new(Cell::new(js_sys::Date::now() + 3000.0 + js_sys::Math::random() * 3000.0));
-        let close_blink = Rc::new(Cell::new(0.0));
-        let next = next_blink.clone();
-        let close = close_blink.clone();
-        let blink_signal = blinking;
-        let callback = Closure::wrap(Box::new(move || {
-            let now = js_sys::Date::now();
-            if blink_signal.get() {
-                if now >= close.get() {
-                    blink_signal.set(false);
-                    next.set(now + 3000.0 + js_sys::Math::random() * 3000.0);
-                }
-            } else if now >= next.get() {
-                blink_signal.set(true);
-                close.set(now + 280.0);
-            }
-        }) as Box<dyn FnMut()>);
-        if let Ok(interval) = window.set_interval_with_callback_and_timeout_and_arguments_0(callback.as_ref().unchecked_ref(), 25) {
-            BLINK_HANDLERS.with(|handlers| { handlers.borrow_mut().insert(interval, callback); });
-            on_cleanup(move || {
-                if let Some(window) = web_sys::window() { window.clear_interval_with_handle(interval); }
-                BLINK_HANDLERS.with(|handlers| { handlers.borrow_mut().remove(&interval); });
-            });
-        }
-    }
     view! {
         <figure
             class="ayra-avatar-stage"
+            data-avatar-variant=class
             data-state=move || state.get().to_ascii_lowercase()
             data-mouth-pulse=move || if mouth_pulse.get() { "true" } else { "false" }
-            data-blinking=move || if blinking.get() { "true" } else { "false" }
+            data-mouth-shape="X"
+            data-mouth-open="0"
+            data-speaking="false"
         >
             <div class="ayra-avatar-scene">
-                <video
-                    class=format!("ayra-avatar-video {class}")
-                    poster="/ayra-portrait.jpg?v=71c8cef3"
-                    muted=true
-                    playsinline=true
-                    preload="none"
-                    data-static-avatar="true"
-                    aria-label="AYRA avatar portrait"
-                ></video>
-                <div class="ayra-avatar-face-overlay" aria-hidden="true">
-                    <span class="ayra-avatar-eye-lid left"></span>
-                    <span class="ayra-avatar-eye-lid right"></span>
-                    <span class="ayra-avatar-mouth"></span>
+                <div class="ayra-avatar-portrait-frame">
+                    <img
+                        class=format!("ayra-avatar-video {class}")
+                        src="/ayra-portrait.png"
+                        alt="AYRA original portrait"
+                    />
+                    <div class="ayra-avatar-face-overlay" aria-hidden="true">
+                        <span class="ayra-avatar-eye-lid left"></span>
+                        <span class="ayra-avatar-eye-lid right"></span>
+                        <AyraMouthSprite/>
+                    </div>
                 </div>
             </div>
         </figure>
@@ -855,15 +882,10 @@ fn SharedAyraPanel(csrf: RwSignal<String>, active_tool: RwSignal<String>, langua
                     if voice_muted.get(){mic_state.set("Idle".to_owned());}
                     else{
                         mic_state.set("Preparing speech".to_owned());
-                        let browser_language=match response.reply_lang.as_str(){
-                            "hi"=>"hi-IN",
-                            "hinglish"=>"en-IN",
-                            _=>"en-US",
-                        };
                         speak_with_kokoro(
                             response.reply_text.clone(),
+                            text.clone(),
                             local_tts_language(&response.reply_text,&response.reply_lang),
-                            browser_language,
                             csrf.get(),
                             mic_state,
                             "Speaking",
@@ -914,7 +936,7 @@ fn SharedAyraPanel(csrf: RwSignal<String>, active_tool: RwSignal<String>, langua
                     {move||if tasks.get().is_empty(){view!{<p>"No tasks for this project."</p>}.into_any()}else{tasks.get().into_iter().take(20).map(|task|{let status_class=format!("task-status-badge {}",task_status_class(&task.status));view!{<div class="ayra-mini-task"><div class="ayra-mini-task-heading"><strong>{task.title}</strong><span class={status_class}>{task.status}</span></div>{task.note.map(|note|view!{<small class="ayra-mini-task-note">{note}</small>})}{task.completed_at.map(|completed_at|view!{<small class="ayra-mini-task-meta">{"Completed "}{completed_at}</small>})}{(task.retries>0).then(||view!{<small class="ayra-mini-task-meta">{format!("Retries: {}",task.retries)}</small>})}</div>}}).collect_view().into_any()}}
                 </div>
             </Show>
-            <Show when=move||active.get()=="mic" fallback=||()><div class="ayra-inline-tool" role="dialog" aria-modal="true" aria-label="Voice controls"><div class="ayra-inline-tool-head"><strong>"MIC / SPEAKER"</strong><button type="button" aria-label="Close voice controls" on:click=move |_|active.set(String::new())>"×"</button></div><p>{move||format!("{} · {}",mic_state.get(),voice_runtime.get())}</p><button type="button" class="ayra-inline-action" on:click=move |_|start_mic()>{move||if mic_state.get()=="Listening"{"Stop listening"}else{"Start browser dictation"}}</button><label for="shared-language">"Language"</label><select id="shared-language" aria-label="Voice language" prop:value=move||language.get() on:change=move|event|{let value=event_target_value(&event);language.set(value.clone());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_language",&value);}}><option value="auto">"Auto"</option><option value="en">"English"</option><option value="hi">"Hindi"</option></select><label><input type="checkbox" prop:checked=move||voice_muted.get() on:change=move|event|{let muted=event_target::<web_sys::HtmlInputElement>(&event).checked();voice_muted.set(muted);if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_voice_muted",if muted{"true"}else{"false"});}}/>"Mute spoken replies"</label><small>"Voice capture uses browser SpeechRecognition; spoken replies use local Kokoro with audio-reactive avatar movement, with browser speech as fallback."</small></div></Show>
+            <Show when=move||active.get()=="mic" fallback=||()><div class="ayra-inline-tool" role="dialog" aria-modal="true" aria-label="Voice controls"><div class="ayra-inline-tool-head"><strong>"MIC / SPEAKER"</strong><button type="button" aria-label="Close voice controls" on:click=move |_|active.set(String::new())>"×"</button></div><p>{move||format!("{} · {}",mic_state.get(),voice_runtime.get())}</p><button type="button" class="ayra-inline-action" on:click=move |_|start_mic()>{move||if mic_state.get()=="Listening"{"Stop listening"}else{"Start browser dictation"}}</button><label for="shared-language">"Language"</label><select id="shared-language" aria-label="Voice language" prop:value=move||language.get() on:change=move|event|{let value=event_target_value(&event);language.set(value.clone());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_language",&value);}}><option value="auto">"Auto"</option><option value="en">"English"</option><option value="hi">"Hindi"</option></select><label><input type="checkbox" prop:checked=move||voice_muted.get() on:change=move|event|{let muted=event_target::<web_sys::HtmlInputElement>(&event).checked();voice_muted.set(muted);if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_voice_muted",if muted{"true"}else{"false"});}}/>"Mute spoken replies"</label><small>"Voice input uses browser SpeechRecognition; spoken replies use local Kokoro with offline Rhubarb lip-sync and no browser TTS fallback."</small></div></Show>
             <section class="shared-ayra-output"><div class="agent-output-heading"><span>"AGENT OUTPUT"</span><small>"SYSTEM"</small></div><p role="log" aria-live="polite">{move||if output_text.get().is_empty(){"No agent output yet.".to_owned()}else{output_text.get()}}</p><p class="drawer-notice" role="status">{move||notice.get()}</p></section>
             <section class="shared-ayra-command ayra-composer-card"><div class="ayra-context-bar"><span>"🌐"</span><select aria-label="Project context" prop:value=move||selected_project.get() on:change=move|event|{let value=event_target_value(&event);selected_project.set(value.clone());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_selected_project",&value);}load_tasks_for_drawer();}><option value="">"Select project"</option>{move||projects.get().into_iter().map(|project|view!{<option value={project.id.clone()}>{project.name}</option>}).collect_view()}</select></div><textarea class="ayra-composer-input" aria-label="Message AYRA" placeholder="Message AYRA..." prop:value=move||message_text.get() on:input=move|event|message_text.set(event_target_value(&event)) on:keydown=move|event|{if event.key()=="Enter"&&!event.shift_key(){event.prevent_default();send_message_for_enter();}}></textarea><div class="ayra-composer-toolbar"><button type="button" title="Open Brain" aria-label="Open Brain" on:click=move |_|{active.set("brain".to_owned());load_memories();}>"🧠"</button><button type="button" title="Start voice dictation" aria-label="Start voice dictation" on:click=move |_|start_mic()>"🎙"</button><button type="button" class="send-button" on:click=move |_|send_message()>"Send"</button></div></section>
         </aside>
@@ -1011,6 +1033,7 @@ fn AyraAgentPage(csrf: RwSignal<String>) -> impl IntoView {
                 Ok((_, response)) => {
                     let task_queued = response.task_id.is_some();
                     active_accent.set(response.accent);
+                    let speaking_context = text.clone();
                     let mut turns = chat_history.get();
                     turns.push(AgentChatTurn { role: ChatRole::User, content: text });
                     turns.push(AgentChatTurn { role: ChatRole::Assistant, content: response.reply_text.clone() });
@@ -1023,8 +1046,8 @@ fn AyraAgentPage(csrf: RwSignal<String>) -> impl IntoView {
                         let browser_language = accent_speech_language(response.accent);
                         speak_with_kokoro(
                             response.reply_text.clone(),
+                            speaking_context,
                             local_tts_language(&response.reply_text,browser_language),
-                            browser_language,
                             token.clone(),
                             avatar_state,
                             "speaking",
@@ -1186,13 +1209,13 @@ fn AyraAgentPage(csrf: RwSignal<String>) -> impl IntoView {
                             </Show>
                             <Show when=move || result_video.get().is_empty() fallback=|| ()>
                                 <Show when=move || !image_url.get().is_empty() fallback=|| ()>
-                                    <figure class="ayra-avatar-stage agent-avatar-stage" data-state=move || avatar_state.get().to_ascii_lowercase() data-mouth-pulse=move || if mouth_pulse.get() { "true" } else { "false" }>
+                                    <figure class="ayra-avatar-stage agent-avatar-stage" data-state=move || avatar_state.get().to_ascii_lowercase() data-mouth-pulse=move || if mouth_pulse.get() { "true" } else { "false" } data-mouth-shape="X" data-sprites-enabled="true">
                                         <div class="ayra-avatar-scene">
                                             <img class="agent-portrait ayra-avatar-video" src=move || image_url.get() alt="Ayra avatar portrait"/>
                                         </div>
                                         <span class="ayra-avatar-eye-lid left"></span>
                                         <span class="ayra-avatar-eye-lid right"></span>
-                                        <span class="ayra-avatar-mouth"></span>
+                                        <AyraMouthSprite/>
                                     </figure>
                                 </Show>
                                 <Show when=move || image_url.get().is_empty() fallback=|| ()>
@@ -2298,12 +2321,6 @@ mod tests {
         assert_eq!(local_tts_language("Hello, take a short break.", "en"), "en");
     }
 
-    #[test]
-    fn development_audio_mouth_closes_on_silence_and_responds_to_voice() {
-        assert_eq!(audio_mouth_open(0.0, true), 0.0);
-        assert!(audio_mouth_open(0.04, true) > audio_mouth_open(0.02, true));
-        assert!((audio_mouth_open(0.0, false) - 0.04).abs() < f64::EPSILON);
-    }
 }
 fn system_timestamp() -> String { js_sys::Date::new_0().to_locale_time_string("en-US").as_string().unwrap_or_else(|| "now".to_owned()) }
 fn format_bytes(size: i64) -> String { if size < 1024 { format!("{size} B") } else if size < 1_048_576 { format!("{:.1} KiB", size as f64 / 1024.0) } else if size < 1_073_741_824 { format!("{:.1} MiB", size as f64 / 1_048_576.0) } else { format!("{:.1} GiB", size as f64 / 1_073_741_824.0) } }
@@ -2352,60 +2369,37 @@ fn speech_recognition_available() -> bool {
     let window = web_sys::window().unwrap();
     js_sys::Reflect::has(&window, &"SpeechRecognition".into()).unwrap_or(false) || js_sys::Reflect::has(&window, &"webkitSpeechRecognition".into()).unwrap_or(false)
 }
-fn speech_synthesis_available() -> bool {
-    web_sys::window().is_some_and(|w| js_sys::Reflect::has(&w, &"speechSynthesis".into()).unwrap_or(false))
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+struct RhubarbMouthCue {
+    start: f64,
+    end: f64,
+    value: String,
 }
-fn speak_reply<Start, Boundary, End>(
-    text: &str,
-    lang: &str,
-    on_start: Start,
-    mut on_boundary: Boundary,
-    on_end: End,
-) -> bool
-where
-    Start: FnMut() + 'static,
-    Boundary: FnMut() + 'static,
-    End: FnMut() + Clone + 'static,
-{
-    if !speech_synthesis_available() { return false; }
-    let Some(window) = web_sys::window() else { return false; };
-    let speech = js_sys::Reflect::get(&window, &"speechSynthesis".into()).unwrap();
-    let utterance = js_sys::Reflect::construct(&js_sys::Function::new_no_args("return new SpeechSynthesisUtterance(arguments[0])"), &js_sys::Array::of1(&text.into())).unwrap();
-    let _ = js_sys::Reflect::set(&utterance, &"lang".into(), &lang.into());
-    let onstart = wasm_bindgen::closure::Closure::wrap(Box::new(on_start) as Box<dyn FnMut()>);
-    let onboundary = wasm_bindgen::closure::Closure::wrap(Box::new(move |_event: wasm_bindgen::JsValue| on_boundary()) as Box<dyn FnMut(_)>);
-    let onend = wasm_bindgen::closure::Closure::wrap(Box::new(on_end.clone()) as Box<dyn FnMut()>);
-    let onerror = wasm_bindgen::closure::Closure::wrap(Box::new(on_end) as Box<dyn FnMut()>);
-    let _ = js_sys::Reflect::set(&utterance, &"onstart".into(), onstart.as_ref());
-    let _ = js_sys::Reflect::set(&utterance, &"onboundary".into(), onboundary.as_ref());
-    let _ = js_sys::Reflect::set(&utterance, &"onend".into(), onend.as_ref());
-    let _ = js_sys::Reflect::set(&utterance, &"onerror".into(), onerror.as_ref());
-    let called = js_sys::Reflect::get(&speech, &"speak".into())
-        .unwrap()
-        .dyn_into::<js_sys::Function>()
-        .unwrap()
-        .call1(&speech, &utterance);
-    if called.is_err() { return false; }
-    onstart.forget();
-    onboundary.forget();
-    onend.forget();
-    onerror.forget();
-    true
+
+#[derive(Debug, serde::Deserialize)]
+struct KokoroLipsyncResponse {
+    audio_base64: String,
+    mouth_cues: Vec<RhubarbMouthCue>,
+    engine: String,
+}
+
+fn valid_rhubarb_shape(shape: &str) -> bool {
+    matches!(shape, "A" | "B" | "C" | "D" | "E" | "F" | "X")
 }
 
 async fn speak_kokoro_reply(
     text: &str,
+    context_text: &str,
     language: &str,
     csrf: &str,
     state: RwSignal<String>,
     speaking_state: &'static str,
     idle_state: &'static str,
+    mouth_pulse: RwSignal<bool>,
 ) -> Result<(), String> {
     let window = web_sys::window().ok_or_else(|| "browser unavailable".to_owned())?;
-    let context = UNLOCKED_AUDIO_CONTEXT.with(|slot| slot.borrow().clone())
-        .ok_or_else(|| "audio was not activated by a user gesture".to_owned())?;
     let headers = Headers::new().map_err(|_| "voice request headers unavailable".to_owned())?;
-    headers.set("accept", "audio/wav").map_err(|_| "voice request headers unavailable".to_owned())?;
+    headers.set("accept", "application/json").map_err(|_| "voice request headers unavailable".to_owned())?;
     headers.set("content-type", "application/json").map_err(|_| "voice request headers unavailable".to_owned())?;
     headers.set("x-csrf-token", csrf).map_err(|_| "voice request headers unavailable".to_owned())?;
 
@@ -2417,7 +2411,7 @@ async fn speak_kokoro_reply(
     request_init.set_body(&wasm_bindgen::JsValue::from_str(
         &json!({"text": text, "lang": language}).to_string(),
     ));
-    let request = Request::new_with_str_and_init("/api/development/voice/tts", &request_init)
+    let request = Request::new_with_str_and_init("/api/development/voice/tts/lipsync", &request_init)
         .map_err(|_| "local voice request could not be created".to_owned())?;
     let response: Response = JsFuture::from(window.fetch_with_request(&request))
         .await
@@ -2435,144 +2429,70 @@ async fn speak_kokoro_reply(
         return Err(detail);
     }
 
-    let blob = JsFuture::from(response.blob().map_err(|_| "local voice audio was unavailable".to_owned())?)
-        .await
-        .map_err(|_| "local voice audio could not be read".to_owned())?
-        .dyn_into::<web_sys::Blob>()
-        .map_err(|_| "local voice audio had an invalid format".to_owned())?;
-    let audio_state = js_sys::Reflect::get(context.as_ref(), &"state".into())
-        .ok()
-        .and_then(|value| value.as_string())
-        .unwrap_or_else(|| "unknown".to_owned());
-    if audio_state != "running" {
-        return Err(format!("Web Audio remained {audio_state} after activation"));
-    }
-    let audio_url = web_sys::Url::create_object_url_with_blob(&blob)
-        .map_err(|_| "local voice audio URL could not be created".to_owned())?;
-    let audio = match HtmlAudioElement::new_with_src(&audio_url) {
-        Ok(audio) => audio,
-        Err(_) => {
-            let _ = web_sys::Url::revoke_object_url(&audio_url);
-            return Err("local voice player could not be created".to_owned());
-        }
-    };
-    let analyser: AnalyserNode = match context.create_analyser() {
-        Ok(analyser) => analyser,
-        Err(_) => {
-            let _ = web_sys::Url::revoke_object_url(&audio_url);
-            return Err("audio analyser could not be created".to_owned());
-        }
-    };
-    analyser.set_fft_size(256);
-    analyser.set_smoothing_time_constant(0.72);
-    let source = match context.create_media_element_source(audio.unchecked_ref::<HtmlMediaElement>()) {
-        Ok(source) => source,
-        Err(_) => {
-            let _ = web_sys::Url::revoke_object_url(&audio_url);
-            return Err("audio analyser could not connect to playback".to_owned());
-        }
-    };
-    if source.connect_with_audio_node(&analyser).is_err()
-        || analyser.connect_with_audio_node(&context.destination()).is_err()
+    let response_data = JsFuture::from(
+        response.json().map_err(|_| "local lip-sync response was unavailable".to_owned())?,
+    )
+    .await
+    .map_err(|_| "local lip-sync response could not be read".to_owned())?;
+    let response_json = js_sys::JSON::stringify(&response_data)
+        .map_err(|_| "local lip-sync response was invalid".to_owned())?
+        .as_string()
+        .ok_or_else(|| "local lip-sync response was invalid".to_owned())?;
+    let lipsync: KokoroLipsyncResponse = serde_json::from_str(&response_json)
+        .map_err(|_| "local lip-sync response was invalid".to_owned())?;
+    if lipsync.engine != "local_any-tts_kokoro-82m+rhubarb-lip-sync-1.14.0"
+        || lipsync.mouth_cues.is_empty()
+        || lipsync.mouth_cues.iter().any(|cue| {
+            !cue.start.is_finite()
+                || !cue.end.is_finite()
+                || cue.start < 0.0
+                || cue.end <= cue.start
+                || !valid_rhubarb_shape(&cue.value)
+        })
     {
-        let _ = web_sys::Url::revoke_object_url(&audio_url);
-        return Err("audio analyser could not connect to the speaker".to_owned());
+        return Err("local lip-sync response failed validation".to_owned());
     }
-    let playback = match audio.play() {
-        Ok(playback) => playback,
-        Err(_) => {
-            let _ = web_sys::Url::revoke_object_url(&audio_url);
-            return Err("browser blocked local voice playback".to_owned());
-        }
-    };
-    if JsFuture::from(playback).await.is_err() {
-        let _ = audio.pause();
-        let _ = web_sys::Url::revoke_object_url(&audio_url);
-        return Err("browser blocked local voice playback".to_owned());
+    let audio_bytes = BASE64
+        .decode(&lipsync.audio_base64)
+        .map_err(|_| "local voice audio had an invalid encoding".to_owned())?;
+    if audio_bytes.is_empty() {
+        return Err("local voice audio was empty".to_owned());
     }
-
+    let audio_data = js_sys::Uint8Array::from(audio_bytes.as_slice());
+    let cue_json = serde_json::to_string(&lipsync.mouth_cues)
+        .map_err(|_| "local lip-sync cues could not be prepared".to_owned())?;
+    let cues = js_sys::JSON::parse(&cue_json)
+        .map_err(|_| "local lip-sync cues could not be read".to_owned())?;
+    let manager = js_sys::Reflect::get(window.as_ref(), &"ayraPortraitAvatar".into())
+        .map_err(|_| "AYRA portrait controller is unavailable".to_owned())?;
+    let speak = js_sys::Reflect::get(&manager, &"speak".into())
+        .ok()
+        .and_then(|value| value.dyn_into::<js_sys::Function>().ok())
+        .ok_or_else(|| "AYRA portrait speech player is unavailable".to_owned())?;
+    let playback = speak
+        .call3(
+            &manager,
+            audio_data.as_ref(),
+            &cues,
+            &wasm_bindgen::JsValue::from_str(context_text),
+        )
+        .map_err(|_| "AYRA portrait speech could not start".to_owned())?
+        .dyn_into::<js_sys::Promise>()
+        .map_err(|_| "AYRA portrait speech player returned an invalid result".to_owned())?;
     state.set(speaking_state.to_owned());
-    let document = web_sys::window().and_then(|window| window.document());
-    let development_avatar = document
-        .as_ref()
-        .and_then(|document| document.query_selector(".development-workspace").ok().flatten())
-        .is_some();
-    let stage = document
-        .and_then(|document| document.query_selector(".ayra-avatar-stage").ok().flatten())
-        .and_then(|element| element.dyn_into::<HtmlElement>().ok());
-    if let Some(stage) = &stage {
-        let _ = stage.set_attribute("data-audio-reactive", "true");
-    }
-    let mut samples = [0_u8; 256];
-    let mut smoothed_mouth_open = 0.0;
-    while !audio.ended() {
-        if audio.paused() {
-            if let Some(stage) = &stage {
-                let _ = stage.remove_attribute("data-audio-reactive");
-                let style = stage.style();
-                let _ = style.remove_property("--ayra-mouth-open");
-                let _ = style.remove_property("--ayra-head-y");
-                let _ = style.remove_property("--ayra-head-tilt");
-            }
-            let _ = web_sys::Url::revoke_object_url(&audio_url);
-            state.set(idle_state.to_owned());
-            return Err("local voice playback stopped unexpectedly".to_owned());
-        }
-        analyser.get_byte_time_domain_data(&mut samples);
-        let rms = (samples.iter().map(|sample| {
-            let centered = (*sample as f64 - 128.0) / 128.0;
-            centered * centered
-        }).sum::<f64>() / samples.len() as f64).sqrt();
-        if let Some(stage) = &stage {
-            let style = stage.style();
-            let target_mouth_open = audio_mouth_open(rms, development_avatar);
-            let mouth_open = if development_avatar {
-                smoothed_mouth_open = smoothed_mouth_open * 0.55 + target_mouth_open * 0.45;
-                smoothed_mouth_open
-            } else {
-                target_mouth_open
-            };
-            let head_y = if development_avatar {
-                -(rms * 12.0).clamp(0.0, 1.4)
-            } else {
-                -(rms * 4.0).clamp(0.0, 1.8)
-            };
-            let head_tilt = if development_avatar {
-                (audio.current_time() * 2.2).sin() * mouth_open * 0.6
-            } else {
-                (rms * 1.2).clamp(0.0, 0.22)
-            };
-            let _ = style.set_property("--ayra-mouth-open", &format!("{mouth_open:.3}"));
-            let _ = style.set_property("--ayra-head-y", &format!("{head_y:.2}px"));
-            let _ = style.set_property("--ayra-head-tilt", &format!("{head_tilt:.3}deg"));
-        }
-        TimeoutFuture::new(32).await;
-    }
-    if let Some(stage) = &stage {
-        let _ = stage.remove_attribute("data-audio-reactive");
-        let style = stage.style();
-        let _ = style.remove_property("--ayra-mouth-open");
-        let _ = style.remove_property("--ayra-head-y");
-        let _ = style.remove_property("--ayra-head-tilt");
-    }
-    let _ = audio.pause();
-    let _ = web_sys::Url::revoke_object_url(&audio_url);
+    mouth_pulse.set(true);
+    JsFuture::from(playback)
+        .await
+        .map_err(|_| "AYRA portrait speech playback failed".to_owned())?;
+    mouth_pulse.set(false);
     state.set(idle_state.to_owned());
     Ok(())
 }
 
-fn audio_mouth_open(rms: f64, development_avatar: bool) -> f64 {
-    if development_avatar {
-        ((rms - 0.006) * 8.5).clamp(0.0, 0.92)
-    } else {
-        ((rms - 0.012) * 5.5).clamp(0.04, 0.92)
-    }
-}
-
 fn speak_with_kokoro(
     text: String,
+    context_text: String,
     tts_language: &'static str,
-    browser_language: &'static str,
     csrf: String,
     state: RwSignal<String>,
     speaking_state: &'static str,
@@ -2583,38 +2503,19 @@ fn speak_with_kokoro(
     spawn_local(async move {
         if let Err(error) = speak_kokoro_reply(
             &text,
+            &context_text,
             tts_language,
             &csrf,
             state,
             speaking_state,
             idle_state,
+            mouth_pulse,
         ).await {
-            notice.set(format!("Local Kokoro voice failed ({error}); using browser voice."));
-            let start_state = state;
-            let end_state = state;
-            let started = speak_reply(
-                &text,
-                browser_language,
-                move || start_state.set(speaking_state.to_owned()),
-                move || pulse_mouth(mouth_pulse),
-                move || end_state.set(idle_state.to_owned()),
-            );
-            if !started {
-                state.set(idle_state.to_owned());
-            }
+            notice.set(format!("Local Kokoro/Rhubarb voice failed: {error}"));
+            mouth_pulse.set(false);
+            state.set(idle_state.to_owned());
         }
     });
-}
-
-fn pulse_mouth(mouth_pulse: RwSignal<bool>) {
-    mouth_pulse.set(true);
-    if let Some(window) = web_sys::window() {
-        let reset = wasm_bindgen::closure::Closure::once_into_js(move || mouth_pulse.set(false));
-        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-            reset.unchecked_ref(),
-            140,
-        );
-    }
 }
 
 fn local_tts_language(text: &str, reply_lang: &str) -> &'static str {
@@ -2768,15 +2669,10 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
                     ayra_action.set(if task_queued{"Task queued".to_owned()}else{"AYRA replied".to_owned()});
                     if voice_muted.get(){ayra_state.set("idle".to_owned());}
                     else{
-                        let browser_language=match response.reply_lang.as_str(){
-                            "hi"=>"hi-IN",
-                            "hinglish"=>"en-IN",
-                            _=>"en-US",
-                        };
                         speak_with_kokoro(
                             response.reply_text.clone(),
+                            text.clone(),
                             local_tts_language(&response.reply_text,&response.reply_lang),
-                            browser_language,
                             csrf.get(),
                             ayra_state,
                             "speaking",
@@ -2880,7 +2776,6 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
                 <div class="status-strip" role="status">
                     <span class=move||if ayra_action.get()=="Thinking"||ayra_action.get()=="Replying live"{"status-dot active"}else{"status-dot success"}></span>
                     <span class:thinking=move||ayra_action.get()=="Thinking"||ayra_action.get()=="Replying live">{move||format!("AYRA · {}",ayra_action.get())}</span>
-                    <small>{move||browser_runtime.get().map(|status|(if status.runtime_installed{"Browser ready"}else{"Browser unavailable"}).to_owned()).unwrap_or_else(||"Checking browser".to_owned())}</small>
                     <button type="button" class="icon-button grid-button" title="Browser sessions" aria-label="Open browser sessions" on:click=move |_|browser_open.update(|v|*v=!*v)>"⌗"</button>
                     <Show when=move||browser_open.get() fallback=||()>
                         <div class="browser-popover" role="dialog" aria-label="Browser status">
@@ -2890,7 +2785,7 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
                         </div>
                     </Show>
                 </div>
-                <div class="browser-empty" role="status"><span>{move||browser_runtime.get().map(|status|(if status.runtime_installed{"No active browser session"}else{"Browser runtime unavailable"}).to_owned()).unwrap_or_else(||"Checking browser runtime".to_owned())}</span></div>
+                <div class="browser-empty" role="status"><span>{move||browser_runtime.get().map(|status|if status.runtime_installed{"No active browser session".to_owned()}else{"No active browser session · Browser runtime unavailable".to_owned()}).unwrap_or_else(||"Checking browser runtime".to_owned())}</span></div>
                 <button type="button" class="secondary-button explorer-toggle" on:click=move |_|explorer_open.update(|v|*v=!*v)>"Open repository explorer"</button>
                 <Show when=move||explorer_open.get() fallback=||()>
                     <section class="explorer-panel">
@@ -2907,7 +2802,6 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
             <aside class="ayra-panel" aria-label="AYRA panel" data-state=move||ayra_state.get().to_ascii_lowercase() on:keydown=move|ev|{if ev.key()=="Escape"{active_tool.set(String::new());}}><Show when=move||!active_tool.get().is_empty() fallback=||()><div class="drawer-scrim" role="presentation" on:click=move |_|active_tool.set(String::new())></div></Show>
                 <section class="ayra-panel-top">
                     <AyraAvatarVideo class="ayra-development-video" state=ayra_state mouth_pulse/>
-                    <span class="ayra-avatar-nameplate" aria-label="AYRA">"AYRA"</span>
                 </section>
                 <section class="ayra-action-row" aria-label="AYRA quick actions">
                     <button type="button" title="Key" class={move||if active_tool.get()=="key"{"ayra-tool-active"}else{""}} on:click=move |_|{active_tool.set("key".to_owned());spawn_local(async move{if let Ok((_,value))=api::<Vec<AyraKeyEntry>>("GET","/api/development/keys",None,None).await{keys.set(value);}else{notice.set("Key vault could not be loaded".to_owned());}});}><span class="quick-action-icon" aria-hidden="true"><AyraActionIcon kind="key"/></span><small>"Key"</small>{move||if key_count.get()>0{view!{<b class="ayra-count-badge">{key_count.get()}</b>}.into_any()}else{view!{}.into_any()}}</button>
@@ -2963,7 +2857,7 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
                         }).collect_view().into_any()}}
                     </div>
                 </Show>
-                <Show when=move||active_tool.get()=="mic" fallback=||()><div class="ayra-inline-tool" role="dialog" aria-modal="true"><div class="ayra-inline-tool-head"><strong>"MIC / SPEAKER"</strong><button type="button" aria-label="Close" on:click=move |_|active_tool.set(String::new())>"×"</button></div><p>{move||if ayra_state.get()=="listening"{"Listening — speak now."}else if ayra_state.get()=="speaking"{"Speaking reply via browser."}else{"Idle — tap Mic to listen or AYRA reply will speak when available."}}</p><label class="ayra-inline-toggle"><input type="checkbox" aria-label="Mute spoken replies" prop:checked=move||voice_muted.get() on:change=move|event|{let muted=event_target::<web_sys::HtmlInputElement>(&event).checked();voice_muted.set(muted);if let Some(storage)=web_sys::window().and_then(|window|window.local_storage().ok().flatten()){let _=storage.set_item("ayra_voice_muted",if muted{"true"}else{"false"});}}/>"Mute spoken replies"</label><small>"Browser voice support is real; no fake audio state."</small></div></Show>
+                <Show when=move||active_tool.get()=="mic" fallback=||()><div class="ayra-inline-tool" role="dialog" aria-modal="true"><div class="ayra-inline-tool-head"><strong>"MIC / SPEAKER"</strong><button type="button" aria-label="Close" on:click=move |_|active_tool.set(String::new())>"×"</button></div><p>{move||if ayra_state.get()=="listening"{"Listening — speak now."}else if ayra_state.get()=="speaking"{"Speaking reply via local Kokoro."}else{"Idle — tap Mic to listen or AYRA reply will speak when available."}}</p><label class="ayra-inline-toggle"><input type="checkbox" aria-label="Mute spoken replies" prop:checked=move||voice_muted.get() on:change=move|event|{let muted=event_target::<web_sys::HtmlInputElement>(&event).checked();voice_muted.set(muted);if let Some(storage)=web_sys::window().and_then(|window|window.local_storage().ok().flatten()){let _=storage.set_item("ayra_voice_muted",if muted{"true"}else{"false"});}}/>"Mute spoken replies"</label><small>"Browser voice support is real; no fake audio state."</small></div></Show>
                 <section class="ayra-panel-output">
                     <div class="agent-output-heading"><span>"AGENT OUTPUT"</span></div>
                     {move||{
@@ -2995,6 +2889,7 @@ fn DevelopmentPage(csrf:RwSignal<String>) -> impl IntoView {
                     </Show>
                 </section>
                 <section class="ayra-panel-command ayra-composer-card">
+                    <div class="ayra-typing-indicator" class:visible=move||matches!(ayra_action.get().as_str(),"Thinking"|"Replying live") aria-hidden=move||if matches!(ayra_action.get().as_str(),"Thinking"|"Replying live"){"false"}else{"true"} role="status" aria-label="AYRA is processing"><span></span></div>
                     <div class="ayra-context-bar"><select aria-label="Project selector" prop:value=move||selected_project.get() on:change=move|ev|{let value=event_target_value(&ev);if value=="__create__"{project_create_open.set(true);}else{selected_project.set(value.clone());messages.set(Vec::new());events.set(Vec::new());if let Some(storage)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()){let _=storage.set_item("ayra_selected_project",&value);}load_project();}}><option value="">"Project"</option>{move||projects.get().into_iter().map(|project|view!{<option value={project.id.clone()}>{project.name}</option>}).collect_view()}<option value="__create__">"Create project…"</option></select></div>
                     <textarea id="ayra-task-input" class="ayra-composer-input" aria-label="Message AYRA" on:focus=move |_|voice_target.set("composer".to_owned()) placeholder="Message AYRA..." prop:value=move||task_title.get() on:input=move|ev|task_title.set(event_target_value(&ev)) on:keydown=move|ev|{if ev.key()=="Enter"&&!ev.shift_key(){ev.prevent_default();queue_task_callback.run(());}}></textarea>
                     <div class="ayra-composer-toolbar"><button type="button" title="Attach file" aria-label="Attach file" on:click=move |_|open_file_picker()>"+"</button><button type="button" title="Mic" aria-label="Microphone" on:click=move |_|start_voice()>"🎙"</button><button type="button" title="Zip export" aria-label="Export project ZIP" on:click=export_zip>"ZIP"</button><button type="button" class="send-button" title="Send or stop" on:click=move |_|queue_task_callback.run(())>"Send"</button></div>

@@ -335,6 +335,7 @@ name = "ayraai-frontend"
 version = "0.1.0"
 dependencies = [
  "ayraai-shared",
+ "base64 0.23.1",
  "console_error_panic_hook",
  "gloo-timers",
  "js-sys",
