@@ -486,6 +486,13 @@ input:focus,textarea:focus,select:focus { border-color:var(--cyan); box-shadow:0
   font-weight:700;
 }
 .franchise-feature-grid .danger-button:hover { background:rgba(231,76,60,.24); }
+.tenant-brand {
+  display:block;
+  margin-bottom:6px;
+  color:var(--text);
+  font-size:12px;
+  letter-spacing:.12em;
+}
 .pairing-code {
   margin:12px 0;
   padding:10px 12px;

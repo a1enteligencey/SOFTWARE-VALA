@@ -1799,6 +1799,7 @@ fn FranchiseOperations(csrf: RwSignal<String>) -> impl IntoView {
                 {move || files.get().into_iter().map(|file| {
                     let download_id=file.id.clone();
                     let share_id=file.id.clone();
+                    let revoke_share_id=file.id.clone();
                     let share_tenant=share_target;
                     let csrf_download=csrf;
                     view! {
@@ -1816,6 +1817,10 @@ fn FranchiseOperations(csrf: RwSignal<String>) -> impl IntoView {
                                 let body=serde_json::json!({"target_tenant_id":"d2e1d8cb-4dca-4e64-8cad-79927628f315","target_user_id":if target.is_empty(){None}else{Some(target)},"permission":"view"}).to_string();
                                 spawn_local(async move { match api::<serde_json::Value>("POST",&format!("/api/franchise/files/{id}/share"),Some(&body),Some(&token)).await { Ok(_)=>notice.set("File shared.".to_owned()), Err(message)=>error.set(message) }});
                             }>"Share view"</button>
+                            <button type="button" class="danger-button" on:click=move |_| {
+                                let id=revoke_share_id.clone(); let token=csrf_download.get();
+                                spawn_local(async move { match api::<serde_json::Value>("POST",&format!("/api/franchise/files/{id}/shares/revoke"),Some("{}"),Some(&token)).await { Ok(_)=>notice.set("File shares revoked.".to_owned()), Err(message)=>error.set(message) }});
+                            }>"Revoke shares"</button>
                         </div>
                     }
                 }).collect_view()}
@@ -1930,6 +1935,7 @@ fn TenantPortal(csrf: RwSignal<String>, actor: AuthUser) -> impl IntoView {
             <div class="page">
                 <div class="page-heading">
                     <div>
+                        <strong class="tenant-brand">"SOFTWARE VALA"</strong>
                         <span class="eyebrow">"TENANT WORKSPACE"</span>
                         <h2>{move || dashboard.get().map(|value| value.tenant.name).unwrap_or_else(|| "Loading tenant…".to_owned())}</h2>
                         <p>{format!("Signed in as {} · {}", actor.email, actor.role)}</p>

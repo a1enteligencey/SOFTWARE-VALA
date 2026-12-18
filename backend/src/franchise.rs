@@ -422,6 +422,48 @@ async fn revoke_share(
     Ok(Json(json!({ "status": "revoked" })))
 }
 
+async fn revoke_file_shares(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<ApiError>)> {
+    let ctx = context(&state, &headers).await?;
+    require_write_csrf(&headers)?;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let result = sqlx::query(
+        "UPDATE franchise_file_shares SET status='revoked',revoked_at=? 
+         WHERE file_id=? AND owner_user_id=? AND status='active'",
+    )
+    .bind(now())
+    .bind(&id)
+    .bind(&ctx.actor.id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    if result.rows_affected() == 0 {
+        return Err(api_error(StatusCode::NOT_FOUND, "no active shares found"));
+    }
+    audit::record(
+        &mut tx,
+        "franchise.file.shares.revoked",
+        Some(&ctx.actor.email),
+        "success",
+        Some(&format!("file={id}")),
+    )
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    tx.commit()
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "share revoke failed"))?;
+    Ok(Json(
+        json!({ "status": "revoked", "revoked": result.rows_affected() }),
+    ))
+}
+
 #[derive(Deserialize)]
 struct KeyCreate {
     label: String,
@@ -770,6 +812,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/franchise/files", get(list_files).post(upload_file))
         .route("/api/franchise/files/{id}/download", get(download_file))
         .route("/api/franchise/files/{id}/share", post(share_file))
+        .route(
+            "/api/franchise/files/{id}/shares/revoke",
+            post(revoke_file_shares),
+        )
         .route(
             "/api/franchise/files/{file_id}/shares/{share_id}/revoke",
             post(revoke_share),
