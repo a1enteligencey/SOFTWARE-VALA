@@ -760,10 +760,12 @@ async fn list_share_targets(
          JOIN tenants t ON t.id=u.tenant_id
          WHERE u.status='active' AND t.status='active'
            AND (u.tenant_id=? OR (t.parent_id=? AND t.type='client'))
+           AND (?!='franchise_manager' OR u.role IN ('franchise','client'))
          ORDER BY u.role,u.email",
     )
     .bind(&ctx.tenant_id)
     .bind(&ctx.tenant_id)
+    .bind(&ctx.actor.role)
     .fetch_all(&state.db)
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
@@ -914,6 +916,8 @@ mod tests {
     use tokio::sync::Mutex;
     use tower::ServiceExt;
 
+    static VAULT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     async fn state(root: &TempDir) -> AppState {
         let db = db::connect(root.path().join("test.db").to_str().unwrap())
             .await
@@ -972,6 +976,7 @@ mod tests {
 
     #[tokio::test]
     async fn franchise_manager_can_use_files_and_is_tenant_scoped() {
+        let _vault_lock = VAULT_ENV_LOCK.lock().unwrap();
         let previous = std::env::var_os("AYRA_VAULT_SECRET");
         unsafe {
             std::env::set_var("AYRA_VAULT_SECRET", "test-franchise-vault");
@@ -988,6 +993,72 @@ mod tests {
             r#"{"filename":"test.txt","mime_type":"text/plain","content_base64":"aGVsbG8="}"#
         ))).await.unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
+        let key_response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/franchise/keys",
+                &manager,
+                true,
+                Body::from(r#"{"label":"Synthetic test key","value":"test-only-value"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(key_response.status(), StatusCode::CREATED);
+        let key: Value =
+            serde_json::from_slice(&to_bytes(key_response.into_body(), 1_048_576).await.unwrap())
+                .unwrap();
+        let key_id = key["id"].as_str().unwrap();
+        assert_eq!(key["masked"], "••••••");
+        let reveal = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/api/franchise/keys/{key_id}/reveal"),
+                &manager,
+                true,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reveal.status(), StatusCode::OK);
+        let reveal: Value =
+            serde_json::from_slice(&to_bytes(reveal.into_body(), 1_048_576).await.unwrap())
+                .unwrap();
+        assert_eq!(reveal["value"], "test-only-value");
+        let foreign_reveal = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/api/franchise/keys/{key_id}/reveal"),
+                &other,
+                true,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(foreign_reveal.status(), StatusCode::NOT_FOUND);
+        let reveal_audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs
+             WHERE action='franchise.key.revealed' AND details=?",
+        )
+        .bind(format!("key={key_id}"))
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(reveal_audit_count, 1);
+        let delete_key = app
+            .clone()
+            .oneshot(request(
+                Method::DELETE,
+                &format!("/api/franchise/keys/{key_id}"),
+                &manager,
+                true,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(delete_key.status(), StatusCode::OK);
 
         let response = app
             .clone()
@@ -1033,12 +1104,37 @@ mod tests {
         let tenant_id = Uuid::new_v4().to_string();
         let owner_session = seed_actor(&state.db, "franchise", &tenant_id).await;
         let manager_session = seed_actor(&state.db, "franchise_manager", &tenant_id).await;
+        let owner_id: String = sqlx::query_scalar("SELECT admin_id FROM sessions WHERE id=?")
+            .bind(&owner_session)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
         let manager_id: String =
             sqlx::query_scalar("SELECT admin_id FROM sessions WHERE id=?")
                 .bind(&manager_session)
                 .fetch_one(&state.db)
                 .await
                 .unwrap();
+        let client_tenant_id = Uuid::new_v4().to_string();
+        let client_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO tenants(id,name,type,owner_email,parent_id,status,created_at)
+             VALUES(?, 'Client', 'client', 'client@example.test', ?, 'active', '2026-01-01T00:00:00Z')",
+        )
+        .bind(&client_tenant_id)
+        .bind(&tenant_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO users(id,email,role,tenant_id,password_hash,status,created_at)
+             VALUES(?, 'client@example.test', 'client', ?, 'unused', 'active', '2026-01-01T00:00:00Z')",
+        )
+        .bind(&client_id)
+        .bind(&client_tenant_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
         let app = app::router(state.clone());
 
         let targets = app
@@ -1062,6 +1158,28 @@ mod tests {
             .iter()
             .any(|user| user["id"] == manager_id && user["tenant_id"] == tenant_id));
 
+        let manager_targets = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/franchise/share-targets",
+                &manager_session,
+                false,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(manager_targets.status(), StatusCode::OK);
+        let manager_targets: Value =
+            serde_json::from_slice(&to_bytes(manager_targets.into_body(), 1_048_576).await.unwrap())
+                .unwrap();
+        let manager_targets = manager_targets["users"].as_array().unwrap();
+        assert!(manager_targets.iter().any(|user| user["id"] == owner_id));
+        assert!(manager_targets.iter().any(|user| user["id"] == client_id));
+        assert!(!manager_targets
+            .iter()
+            .any(|user| user["role"] == "franchise_manager"));
+
         let upload = app
             .clone()
             .oneshot(request(
@@ -1080,6 +1198,55 @@ mod tests {
             serde_json::from_slice(&to_bytes(upload.into_body(), 1_048_576).await.unwrap())
                 .unwrap();
         let file_id = upload_json["id"].as_str().unwrap();
+
+        let download = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/api/franchise/files/{file_id}/download"),
+                &owner_session,
+                false,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(download.status(), StatusCode::OK);
+        let download: Value =
+            serde_json::from_slice(&to_bytes(download.into_body(), 1_048_576).await.unwrap())
+                .unwrap();
+        assert_eq!(download["filename"], "share-test.txt");
+        assert_eq!(download["mime_type"], "text/plain");
+        assert_eq!(download["content_base64"], "aGVsbG8=");
+        assert_eq!(download["size_bytes"], 5);
+
+        let foreign_tenant_id = Uuid::new_v4().to_string();
+        let foreign_session =
+            seed_actor(&state.db, "franchise_manager", &foreign_tenant_id).await;
+        let foreign_user_id: String =
+            sqlx::query_scalar("SELECT admin_id FROM sessions WHERE id=?")
+                .bind(&foreign_session)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        let foreign_share = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                &format!("/api/franchise/files/{file_id}/share"),
+                &owner_session,
+                true,
+                Body::from(
+                    serde_json::json!({
+                        "target_user_id": foreign_user_id,
+                        "target_tenant_id": foreign_tenant_id,
+                        "permission": "view"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(foreign_share.status(), StatusCode::NOT_FOUND);
 
         let share = app
             .clone()

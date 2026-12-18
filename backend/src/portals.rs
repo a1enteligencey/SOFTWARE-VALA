@@ -801,6 +801,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn franchise_manager_cannot_create_client_accounts() {
+        let root = TempDir::new().unwrap();
+        let state = test_state(&root).await;
+        let (tenant_id, _) = seed_tenant(&state, "franchise", "owner@example.test", None).await;
+        let manager_id = Uuid::new_v4().to_string();
+        let manager_session = Uuid::new_v4().to_string();
+        let timestamp = now();
+        sqlx::query("INSERT INTO users(id,email,role,tenant_id,password_hash,status,created_at) VALUES(?, 'manager@example.test', 'franchise_manager', ?, 'unused', 'active', ?)")
+            .bind(&manager_id)
+            .bind(&tenant_id)
+            .bind(&timestamp)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sessions(id,admin_id,actor_kind,expires_at,created_at) VALUES(?,?,'user','2099-01-01T00:00:00Z',?)")
+            .bind(&manager_session)
+            .bind(&manager_id)
+            .bind(&timestamp)
+            .execute(&state.db)
+            .await
+            .unwrap();
+
+        let response = app::router(state)
+            .oneshot(request(
+                Method::POST,
+                "/api/tenant/clients",
+                &manager_session,
+                r#"{"name":"Blocked client","owner_email":"blocked@example.test","password":"long-enough-password"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn profile_avatar_is_validated_persisted_and_scoped_to_the_session_user() {
         let root = TempDir::new().unwrap();
         let state = test_state(&root).await;
