@@ -2,12 +2,17 @@ use crate::{audit, state::AppState};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::password_hash::{rand_core::OsRng, SaltString};
 use axum::{extract::State, http::{HeaderMap, StatusCode}, Json};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ayraai_shared::{ApiError, AuthResponse, AuthUser, CsrfResponse, LoginRequest, SetupRequest};
 use chrono::{Duration, Utc};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::env::VarError;
 use std::time::{Duration as StdDuration, Instant};
 use uuid::Uuid;
+
+const LOGIN_WINDOW: StdDuration = StdDuration::from_secs(900);
+const MAX_LOGIN_WINDOWS: usize = 4096;
 
 pub type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
 
@@ -64,8 +69,19 @@ pub fn validate_csrf(headers: &HeaderMap) -> bool {
     }
 }
 
-fn client_key(headers: &HeaderMap) -> String {
-    headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.split(',').next()).map(str::trim).filter(|v| !v.is_empty()).unwrap_or("unknown").to_owned()
+fn client_key(headers: &HeaderMap, email: &str) -> String {
+    // Nginx overwrites X-Real-IP; X-Forwarded-For can contain attacker-controlled entries.
+    let client_ip = headers
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<std::net::IpAddr>().ok())
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let mut hasher = Sha256::new();
+    hasher.update(client_ip.as_bytes());
+    hasher.update([0]);
+    hasher.update(email.as_bytes());
+    URL_SAFE_NO_PAD.encode(hasher.finalize())
 }
 
 fn validate_email(email: &str) -> bool {
@@ -133,13 +149,18 @@ async fn verify_hash(hash: &str, password: &str) -> bool {
 pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<LoginRequest>) -> Result<axum::response::Response, (StatusCode, Json<ApiError>)> {
     if !validate_csrf(&headers) { return Err(error(StatusCode::FORBIDDEN, "invalid CSRF token")); }
     let cookie_domain = configured_cookie_domain().map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "cookie domain configuration invalid"))?;
-    let key = client_key(&headers);
+    let email = req.email.trim().to_lowercase();
+    let key = client_key(&headers, &email);
     let mut attempts = state.login_attempts.lock().await;
-    let entry = attempts.entry(key.clone()).or_insert(crate::state::LoginWindow { attempts: 0, reset_at: Instant::now() + StdDuration::from_secs(900) });
-    if entry.reset_at <= Instant::now() { entry.attempts = 0; entry.reset_at = Instant::now() + StdDuration::from_secs(900); }
+    let window_now = Instant::now();
+    attempts.retain(|_, entry| entry.reset_at > window_now);
+    if !attempts.contains_key(&key) && attempts.len() >= MAX_LOGIN_WINDOWS {
+        audit(&state, "auth.login", Some(&req.email), "rate_limited", Some("login throttle capacity reached")).await?;
+        return Err(error(StatusCode::TOO_MANY_REQUESTS, "too many login attempts"));
+    }
+    let entry = attempts.entry(key).or_insert(crate::state::LoginWindow { attempts: 0, reset_at: window_now + LOGIN_WINDOW });
     if entry.attempts >= 5 { audit(&state, "auth.login", Some(&req.email), "rate_limited", None).await?; return Err(error(StatusCode::TOO_MANY_REQUESTS, "too many login attempts")); }
 
-    let email = req.email.trim().to_lowercase();
     let super_row = sqlx::query("SELECT id,email,password_hash,role FROM super_admins WHERE email=?")
         .bind(&email).fetch_optional(&state.db).await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     let user_row = if super_row.is_none() {
@@ -178,7 +199,7 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(req):
 
 pub async fn current_actor(state: &AppState, headers: &HeaderMap) -> Option<AuthUser> {
     let session = cookie_value(headers, "ayra_session")?;
-    let row = sqlx::query("SELECT s.actor_kind,a.id,a.email,a.role FROM sessions s JOIN super_admins a ON s.actor_kind='super_admin' AND a.id=s.admin_id WHERE s.id=? AND s.expires_at > ? UNION ALL SELECT s.actor_kind,a.id,a.email,a.role FROM sessions s JOIN users a ON s.actor_kind='user' AND a.id=s.admin_id WHERE s.id=? AND s.expires_at > ?")
+    let row = sqlx::query("SELECT s.actor_kind,a.id,a.email,a.role FROM sessions s JOIN super_admins a ON s.actor_kind='super_admin' AND a.id=s.admin_id WHERE s.id=? AND s.expires_at > ? UNION ALL SELECT s.actor_kind,a.id,a.email,a.role FROM sessions s JOIN users a ON s.actor_kind='user' AND a.id=s.admin_id WHERE s.id=? AND s.expires_at > ? AND a.status='active'")
         .bind(&session).bind(now()).bind(&session).bind(now()).fetch_optional(&state.db).await.ok()??;
     Some(AuthUser { id: row.get("id"), email: row.get("email"), role: row.get("role") })
 }
@@ -238,6 +259,126 @@ mod tests {
             bootstrap_token: None,
             login_attempts: Arc::new(Mutex::new(HashMap::<String, LoginWindow>::new())),
         }
+    }
+
+    #[tokio::test]
+    async fn rotating_forwarded_for_does_not_bypass_login_throttle() {
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(&root).await;
+        let email = "missing@example.test";
+
+        for last_octet in 1..=5 {
+            let mut headers = HeaderMap::new();
+            headers.insert("cookie", "ayra_csrf=test-token".parse().unwrap());
+            headers.insert("x-csrf-token", "test-token".parse().unwrap());
+            headers.insert("x-real-ip", "203.0.113.10".parse().unwrap());
+            headers.insert(
+                "x-forwarded-for",
+                format!("198.51.100.{last_octet}").parse().unwrap(),
+            );
+            let error = login(
+                State(state.clone()),
+                headers,
+                Json(LoginRequest {
+                    email: email.to_owned(),
+                    password: String::new(),
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0, StatusCode::UNAUTHORIZED);
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", "ayra_csrf=test-token".parse().unwrap());
+        headers.insert("x-csrf-token", "test-token".parse().unwrap());
+        headers.insert("x-real-ip", "203.0.113.10".parse().unwrap());
+        headers.insert("x-forwarded-for", "198.51.100.99".parse().unwrap());
+        let error = login(
+            State(state),
+            headers,
+            Json(LoginRequest {
+                email: email.to_owned(),
+                password: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.0, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn login_throttle_window_map_is_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(&root).await;
+        {
+            let mut attempts = state.login_attempts.lock().await;
+            let reset_at = Instant::now() + LOGIN_WINDOW;
+            for index in 0..MAX_LOGIN_WINDOWS {
+                attempts.insert(
+                    format!("window-{index}"),
+                    LoginWindow {
+                        attempts: 0,
+                        reset_at,
+                    },
+                );
+            }
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", "ayra_csrf=test-token".parse().unwrap());
+        headers.insert("x-csrf-token", "test-token".parse().unwrap());
+        headers.insert("x-real-ip", "203.0.113.11".parse().unwrap());
+        let error = login(
+            State(state.clone()),
+            headers,
+            Json(LoginRequest {
+                email: "new@example.test".to_owned(),
+                password: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(state.login_attempts.lock().await.len(), MAX_LOGIN_WINDOWS);
+    }
+
+    #[tokio::test]
+    async fn disabled_user_session_is_unauthorized() {
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(&root).await;
+        sqlx::query(
+            "INSERT INTO users(id,email,role,tenant_id,password_hash,status,created_at) VALUES(?, ?, ?, NULL, ?, ?, ?)",
+        )
+        .bind("disabled-user")
+        .bind("disabled@example.test")
+        .bind("developer")
+        .bind("unused")
+        .bind("disabled")
+        .bind(now())
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions(id,admin_id,actor_kind,expires_at,created_at) VALUES(?, ?, 'user', ?, ?)",
+        )
+        .bind("disabled-session")
+        .bind("disabled-user")
+        .bind(session_expiry())
+        .bind(now())
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", "ayra_session=disabled-session".parse().unwrap());
+        let error = require_roles(&state, &headers, &["developer"])
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.0, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

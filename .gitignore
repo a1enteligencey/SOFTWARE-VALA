@@ -1,5 +1,7 @@
 /target
 /frontend/dist
+.env
+.credentials*
 *.db
 *.db-shm
 *.db-wal
