@@ -309,7 +309,7 @@ async fn download_file(
 
 #[derive(Deserialize)]
 struct ShareRequest {
-    target_tenant_id: String,
+    target_tenant_id: Option<String>,
     target_user_id: Option<String>,
     permission: String,
 }
@@ -344,16 +344,52 @@ async fn share_file(
             "only the file owner can share",
         ));
     }
-    let target_tenant_exists: bool =
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tenants WHERE id=?")
-            .bind(&req.target_tenant_id)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?
+    let target_tenant_id = if let Some(target_user_id) = req.target_user_id.as_deref() {
+        let user_tenant_id = sqlx::query_scalar::<_, String>(
+            "SELECT u.tenant_id FROM users u JOIN tenants t ON t.id=u.tenant_id
+             WHERE u.id=? AND u.status='active' AND t.status='active'
+               AND (u.tenant_id=? OR (t.parent_id=? AND t.type='client'))",
+        )
+        .bind(target_user_id)
+        .bind(&ctx.tenant_id)
+        .bind(&ctx.tenant_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "share target not found"))?;
+        if req
+            .target_tenant_id
+            .as_deref()
+            .is_some_and(|tenant_id| tenant_id != user_tenant_id)
+        {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "share target tenant does not match user",
+            ));
+        }
+        user_tenant_id
+    } else {
+        let target_tenant_id = req
+            .target_tenant_id
+            .as_deref()
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "share target required"))?;
+        let allowed: bool = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM tenants
+             WHERE id=? AND status='active'
+               AND (id=? OR (parent_id=? AND type='client'))",
+        )
+        .bind(target_tenant_id)
+        .bind(&ctx.tenant_id)
+        .bind(&ctx.tenant_id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?
             > 0;
-    if !target_tenant_exists {
-        return Err(api_error(StatusCode::NOT_FOUND, "target tenant not found"));
-    }
+        if !allowed {
+            return Err(api_error(StatusCode::NOT_FOUND, "share target not found"));
+        }
+        target_tenant_id.to_owned()
+    };
     let share_id = Uuid::new_v4().to_string();
     let mut tx = state
         .db
@@ -364,7 +400,7 @@ async fn share_file(
         "INSERT INTO franchise_file_shares(id,file_id,owner_user_id,target_tenant_id,target_user_id,permission,status,created_at)
          VALUES(?,?,?,?,?,?,'active',?)",
     )
-    .bind(&share_id).bind(&id).bind(&ctx.actor.id).bind(&req.target_tenant_id)
+    .bind(&share_id).bind(&id).bind(&ctx.actor.id).bind(&target_tenant_id)
     .bind(req.target_user_id.as_deref()).bind(&req.permission).bind(now())
     .execute(&mut *tx).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "share save failed"))?;
     audit::record(
@@ -713,6 +749,38 @@ async fn list_devices(
     Ok(Json(json!({ "devices": devices })))
 }
 
+async fn list_share_targets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<ApiError>)> {
+    let ctx = context(&state, &headers).await?;
+    let rows = sqlx::query(
+        "SELECT u.id,u.email,u.role,u.tenant_id
+         FROM users u
+         JOIN tenants t ON t.id=u.tenant_id
+         WHERE u.status='active' AND t.status='active'
+           AND (u.tenant_id=? OR (t.parent_id=? AND t.type='client'))
+         ORDER BY u.role,u.email",
+    )
+    .bind(&ctx.tenant_id)
+    .bind(&ctx.tenant_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let users = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row.get::<String,_>("id"),
+                "email": row.get::<String,_>("email"),
+                "role": row.get::<String,_>("role"),
+                "tenant_id": row.get::<String,_>("tenant_id")
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({ "users": users })))
+}
+
 async fn device_action(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -810,6 +878,7 @@ async fn device_action(
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/franchise/files", get(list_files).post(upload_file))
+        .route("/api/franchise/share-targets", get(list_share_targets))
         .route("/api/franchise/files/{id}/download", get(download_file))
         .route("/api/franchise/files/{id}/share", post(share_file))
         .route(
@@ -955,5 +1024,116 @@ mod tests {
             Some(v) => unsafe { std::env::set_var("AYRA_VAULT_SECRET", v) },
             None => unsafe { std::env::remove_var("AYRA_VAULT_SECRET") },
         }
+    }
+
+    #[tokio::test]
+    async fn sharing_targets_selected_user_and_revoke_updates_that_share() {
+        let root = tempfile::tempdir().unwrap();
+        let state = state(&root).await;
+        let tenant_id = Uuid::new_v4().to_string();
+        let owner_session = seed_actor(&state.db, "franchise", &tenant_id).await;
+        let manager_session = seed_actor(&state.db, "franchise_manager", &tenant_id).await;
+        let manager_id: String =
+            sqlx::query_scalar("SELECT admin_id FROM sessions WHERE id=?")
+                .bind(&manager_session)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        let app = app::router(state.clone());
+
+        let targets = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/franchise/share-targets",
+                &owner_session,
+                false,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(targets.status(), StatusCode::OK);
+        let target_json: Value =
+            serde_json::from_slice(&to_bytes(targets.into_body(), 1_048_576).await.unwrap())
+                .unwrap();
+        assert!(target_json["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|user| user["id"] == manager_id && user["tenant_id"] == tenant_id));
+
+        let upload = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/franchise/files",
+                &owner_session,
+                true,
+                Body::from(
+                    r#"{"filename":"share-test.txt","mime_type":"text/plain","content_base64":"aGVsbG8="}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(upload.status(), StatusCode::CREATED);
+        let upload_json: Value =
+            serde_json::from_slice(&to_bytes(upload.into_body(), 1_048_576).await.unwrap())
+                .unwrap();
+        let file_id = upload_json["id"].as_str().unwrap();
+
+        let share = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                &format!("/api/franchise/files/{file_id}/share"),
+                &owner_session,
+                true,
+                Body::from(
+                    serde_json::json!({
+                        "target_user_id": manager_id,
+                        "target_tenant_id": tenant_id,
+                        "permission": "view"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(share.status(), StatusCode::CREATED);
+        let share_json: Value =
+            serde_json::from_slice(&to_bytes(share.into_body(), 1_048_576).await.unwrap())
+                .unwrap();
+        let share_id = share_json["id"].as_str().unwrap();
+        let stored: (String, String, String) = sqlx::query_as(
+            "SELECT target_tenant_id,target_user_id,status
+             FROM franchise_file_shares WHERE id=?",
+        )
+        .bind(share_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(stored.0, tenant_id);
+        assert_eq!(stored.1, manager_id);
+        assert_eq!(stored.2, "active");
+
+        let revoke = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                &format!("/api/franchise/files/{file_id}/shares/{share_id}/revoke"),
+                &owner_session,
+                true,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(revoke.status(), StatusCode::OK);
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM franchise_file_shares WHERE id=?")
+                .bind(share_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(status, "revoked");
     }
 }

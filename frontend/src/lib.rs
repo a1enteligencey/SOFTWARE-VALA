@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 use wasm_bindgen::{closure::Closure, JsCast};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Headers, HtmlVideoElement, MediaStream, Request, RequestCredentials, RequestInit, RequestMode, Response, RtcConfiguration, RtcPeerConnection, RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent};
+use web_sys::{Blob, BlobPropertyBag, Headers, HtmlVideoElement, MediaStream, Request, RequestCredentials, RequestInit, RequestMode, Response, RtcConfiguration, RtcPeerConnection, RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent, Url};
 
 #[derive(Clone, Copy, PartialEq)] enum Screen { Loading, Setup, Login, App }
 
@@ -1679,11 +1679,127 @@ struct FranchiseDeviceRow {
     entitlement: String,
 }
 
+#[derive(Clone)]
+struct FranchiseShareTargetRow {
+    id: String,
+    email: String,
+    role: String,
+    tenant_id: String,
+}
+
+#[component]
+fn FranchiseKeyRowView(
+    key: FranchiseKeyRow,
+    csrf: RwSignal<String>,
+    keys: RwSignal<Vec<FranchiseKeyRow>>,
+    notice: RwSignal<String>,
+    error: RwSignal<String>,
+) -> impl IntoView {
+    let revealed = RwSignal::new(None::<String>);
+    let reveal_id = key.id.clone();
+    let delete_id = key.id;
+    view! {
+        <div class="record-row">
+            <strong>{key.label}</strong>
+            <code>{move || revealed.get().unwrap_or_else(|| "••••••".to_owned())}</code>
+            <button type="button" class="secondary-button" on:click=move |_| {
+                let id = reveal_id.clone();
+                if revealed.get().is_some() {
+                    revealed.set(None);
+                    return;
+                }
+                let confirmed = web_sys::window()
+                    .is_some_and(|window| window.confirm_with_message("Reveal this secret key?").unwrap_or(false));
+                if !confirmed {
+                    return;
+                }
+                let token = csrf.get();
+                spawn_local(async move {
+                    match api::<serde_json::Value>(
+                        "GET",
+                        &format!("/api/franchise/keys/{id}/reveal"),
+                        None,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        Ok((_, value)) => match value.get("value").and_then(|value| value.as_str()) {
+                            Some(secret) => {
+                                revealed.set(Some(secret.to_owned()));
+                                notice.set("Key revealed. Hide it when finished.".to_owned());
+                            }
+                            None => error.set("Key reveal response did not contain a value.".to_owned()),
+                        },
+                        Err(message) => error.set(message),
+                    }
+                });
+            }>
+                {move || if revealed.get().is_some() { "Hide" } else { "Show" }}
+            </button>
+            <Show when=move || revealed.get().is_some() fallback=|| ()>
+                <button type="button" class="secondary-button" on:click=move |_| {
+                    let Some(secret) = revealed.get() else {
+                        return;
+                    };
+                    let Some(window) = web_sys::window() else {
+                        error.set("Clipboard is unavailable.".to_owned());
+                        return;
+                    };
+                    let result = window.navigator().clipboard().write_text(&secret);
+                    spawn_local(async move {
+                        match JsFuture::from(result).await {
+                            Ok(_) => notice.set("Key copied to clipboard.".to_owned()),
+                            Err(_) => error.set("Could not copy key to clipboard.".to_owned()),
+                        }
+                    });
+                }>
+                    "Copy"
+                </button>
+            </Show>
+            <button type="button" class="secondary-button" on:click=move |_| {
+                let id = delete_id.clone();
+                let token = csrf.get();
+                spawn_local(async move {
+                    match api::<serde_json::Value>(
+                        "DELETE",
+                        &format!("/api/franchise/keys/{id}"),
+                        None,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            revealed.set(None);
+                            notice.set("Key deleted.".to_owned());
+                            match api::<serde_json::Value>("GET", "/api/franchise/keys", None, None).await {
+                                Ok((_, value)) => {
+                                    let rows = value.get("keys").and_then(|value| value.as_array())
+                                        .map(|items| items.iter().filter_map(|item| Some(FranchiseKeyRow {
+                                            id: item.get("id")?.as_str()?.to_owned(),
+                                            label: item.get("label")?.as_str()?.to_owned(),
+                                        })).collect())
+                                        .unwrap_or_default();
+                                    keys.set(rows);
+                                }
+                                Err(message) => error.set(message),
+                            }
+                        }
+                        Err(message) => error.set(message),
+                    }
+                });
+            }>
+                "Delete"
+            </button>
+        </div>
+    }
+}
+
 #[component]
 fn FranchiseOperations(csrf: RwSignal<String>) -> impl IntoView {
     let files = RwSignal::new(Vec::<FranchiseFileRow>::new());
     let keys = RwSignal::new(Vec::<FranchiseKeyRow>::new());
     let devices = RwSignal::new(Vec::<FranchiseDeviceRow>::new());
+    let share_targets = RwSignal::new(Vec::<FranchiseShareTargetRow>::new());
     let notice = RwSignal::new(String::new());
     let error = RwSignal::new(String::new());
     let file_name = RwSignal::new(String::new());
@@ -1724,6 +1840,18 @@ fn FranchiseOperations(csrf: RwSignal<String>) -> impl IntoView {
                         entitlement: item.get("entitlement")?.as_str()?.to_owned(),
                     })).collect()).unwrap_or_default();
                     devices.set(rows);
+                }
+                Err(message) => error.set(message),
+            }
+            match api::<serde_json::Value>("GET", "/api/franchise/share-targets", None, None).await {
+                Ok((_, value)) => {
+                    let rows = value.get("users").and_then(|v| v.as_array()).map(|items| items.iter().filter_map(|item| Some(FranchiseShareTargetRow {
+                        id: item.get("id")?.as_str()?.to_owned(),
+                        email: item.get("email")?.as_str()?.to_owned(),
+                        role: item.get("role")?.as_str().unwrap_or("user").to_owned(),
+                        tenant_id: item.get("tenant_id")?.as_str()?.to_owned(),
+                    })).collect()).unwrap_or_default();
+                    share_targets.set(rows);
                 }
                 Err(message) => error.set(message),
             }
@@ -1795,7 +1923,15 @@ fn FranchiseOperations(csrf: RwSignal<String>) -> impl IntoView {
                     <label><span>"Text content"</span><textarea prop:value=move || file_text.get() on:input=move |event| file_text.set(event_target_value(&event)) required></textarea></label>
                     <button class="primary-button">"Upload file"</button>
                 </form>
-                <label><span>"Share target user ID"</span><input prop:value=move || share_target.get() on:input=move |event| share_target.set(event_target_value(&event)) placeholder="Optional"/></label>
+                <label><span>"Share target"</span>
+                    <select prop:value=move || share_target.get() on:change=move |event| share_target.set(event_target_value(&event))>
+                        <option value="">"Select owner, manager or client"</option>
+                        {move || share_targets.get().into_iter().map(|target| {
+                            let id=target.id.clone();
+                            view! { <option value={id}>{format!("{} · {}", target.email, target.role)}</option> }
+                        }).collect_view()}
+                    </select>
+                </label>
                 {move || files.get().into_iter().map(|file| {
                     let download_id=file.id.clone();
                     let share_id=file.id.clone();
@@ -1808,13 +1944,26 @@ fn FranchiseOperations(csrf: RwSignal<String>) -> impl IntoView {
                             <button type="button" class="secondary-button" on:click=move |_| {
                                 let id=download_id.clone(); let token=csrf_download.get();
                                 spawn_local(async move { match api::<serde_json::Value>("GET",&format!("/api/franchise/files/{id}/download"),None,Some(&token)).await {
-                                    Ok((_, value)) => { let name=value.get("filename").and_then(|v|v.as_str()).unwrap_or("file"); let size=value.get("size_bytes").and_then(|v|v.as_i64()).unwrap_or(0); notice.set(format!("Downloaded {} ({} bytes).",name,size)); }
+                                    Ok((_, value)) => {
+                                        let name=value.get("filename").and_then(|v|v.as_str()).unwrap_or("file");
+                                        let mime=value.get("mime_type").and_then(|v|v.as_str()).unwrap_or("application/octet-stream");
+                                        let content=value.get("content_base64").and_then(|v|v.as_str()).unwrap_or_default();
+                                        match trigger_franchise_download(name,mime,content) {
+                                            Ok(()) => notice.set(format!("Downloaded {name}.")),
+                                            Err(message) => error.set(message),
+                                        }
+                                    }
                                     Err(message)=>error.set(message),
                                 }});
                             }>"Download"</button>
                             <button type="button" class="secondary-button" on:click=move |_| {
                                 let id=share_id.clone(); let target=share_tenant.get(); let token=csrf_download.get();
-                                let body=serde_json::json!({"target_tenant_id":"d2e1d8cb-4dca-4e64-8cad-79927628f315","target_user_id":if target.is_empty(){None}else{Some(target)},"permission":"view"}).to_string();
+                                let target_user=share_targets.get().into_iter().find(|candidate| candidate.id==target);
+                                let Some(target_user)=target_user else {
+                                    error.set("Select a valid share target first.".to_owned());
+                                    return;
+                                };
+                                let body=serde_json::json!({"target_tenant_id":target_user.tenant_id,"target_user_id":target_user.id,"permission":"view"}).to_string();
                                 spawn_local(async move { match api::<serde_json::Value>("POST",&format!("/api/franchise/files/{id}/share"),Some(&body),Some(&token)).await { Ok(_)=>notice.set("File shared.".to_owned()), Err(message)=>error.set(message) }});
                             }>"Share view"</button>
                             <button type="button" class="danger-button" on:click=move |_| {
@@ -1832,12 +1981,8 @@ fn FranchiseOperations(csrf: RwSignal<String>) -> impl IntoView {
                     <label><span>"Key value"</span><input type="password" prop:value=move || key_value.get() on:input=move |event| key_value.set(event_target_value(&event)) required maxlength="4096"/></label>
                     <button class="primary-button">"Store key"</button>
                 </form>
-                {move || keys.get().into_iter().map(|key| {
-                    let reveal_id=key.id.clone(); let delete_id=key.id.clone(); let csrf_key=csrf;
-                    view! { <div class="record-row"><strong>{key.label}</strong><span>"••••••"</span>
-                        <button type="button" class="secondary-button" on:click=move |_| { let id=reveal_id.clone(); let token=csrf_key.get(); spawn_local(async move { match api::<serde_json::Value>("GET",&format!("/api/franchise/keys/{id}/reveal"),None,Some(&token)).await { Ok(_)=>notice.set("Key reveal audited.".to_owned()), Err(message)=>error.set(message) }}); }>"Reveal"</button>
-                        <button type="button" class="secondary-button" on:click=move |_| { let id=delete_id.clone(); let token=csrf_key.get(); spawn_local(async move { match api::<serde_json::Value>("DELETE",&format!("/api/franchise/keys/{id}"),None,Some(&token)).await { Ok(_)=>{notice.set("Key deleted.".to_owned());refresh();}, Err(message)=>error.set(message) }}); }>"Delete"</button>
-                    </div> }
+                {move || keys.get().into_iter().map(|key| view! {
+                    <FranchiseKeyRowView key=key csrf=csrf keys=keys notice=notice error=error/>
                 }).collect_view()}
             </article>
             <article class="panel-card">
@@ -1880,6 +2025,7 @@ fn TenantPortal(csrf: RwSignal<String>, actor: AuthUser) -> impl IntoView {
             owner_email: client_email.get(),
             password: client_password.get(),
         }).unwrap();
+    let is_franchise_manager = actor.role == "franchise_manager";
         let token = csrf.get();
         spawn_local(async move {
             match api::<TenantEntry>("POST", "/api/tenant/clients", Some(&body), Some(&token)).await {
@@ -1946,7 +2092,7 @@ fn TenantPortal(csrf: RwSignal<String>, actor: AuthUser) -> impl IntoView {
                         <a class="secondary-button" href="/franchise" aria-current="page">"Franchise Home"</a>
                     </nav>
                 }.into_any() } else { ().into_any() }}
-                {if matches!(actor.role.as_str(), "reseller" | "franchise" | "franchise_manager") { view! { <a class="secondary-button tenant-influencer-link" href="/influencers">"Influencer Management"</a> }.into_any() } else { ().into_any() }}
+                {if matches!(actor.role.as_str(), "reseller" | "franchise") { view! { <a class="secondary-button tenant-influencer-link" href="/influencers">"Influencer Management"</a> }.into_any() } else { ().into_any() }}
                 <p class="dashboard-error" role="alert">{move || error.get()}</p>
                 <p class="dev-notice" role="status">{move || notice.get()}</p>
                 <Show when=move || dashboard.get().is_some() fallback=|| ()>
@@ -1967,7 +2113,7 @@ fn TenantPortal(csrf: RwSignal<String>, actor: AuthUser) -> impl IntoView {
                                 <label><span>"Project name"</span><input prop:value=move || project_name.get() on:input=move |event| project_name.set(event_target_value(&event)) required/></label>
                                 <button class="primary-button">"Create project"</button>
                             </form>
-                            <Show when=move || dashboard.get().as_ref().is_some_and(|value| value.tenant.tenant_type != "client") fallback=|| ()>
+                            <Show when=move || !is_franchise_manager && dashboard.get().as_ref().is_some_and(|value| value.tenant.tenant_type != "client") fallback=|| ()>
                                 <h3>"Create client account"</h3>
                                 <form class="stack-form" on:submit=create_client>
                                     <label><span>"Client name"</span><input prop:value=move || client_name.get() on:input=move |event| client_name.set(event_target_value(&event)) required/></label>
@@ -2581,7 +2727,7 @@ fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{
     if matches!(role.as_str(), "reseller" | "franchise" | "franchise_manager" | "client") && path != "/influencers" {
         return view! { <TenantPortal csrf actor/> }.into_any();
     }
-    let allowed=role=="super_admin" || (role=="boss" && path=="/boss") || (matches!(role.as_str(), "reseller" | "franchise" | "franchise_manager") && path=="/influencers");
+    let allowed=role=="super_admin" || (role=="boss" && path=="/boss") || (matches!(role.as_str(), "reseller" | "franchise") && path=="/influencers");
     if !allowed { return view!{<main class="auth-page"><section class="auth-card"><span class="eyebrow">"403 FORBIDDEN"</span><h1>"Access denied"</h1><p>"Your role does not have access to this route."</p></section></main>}.into_any(); }
     if path=="/development" { return view!{<DevelopmentPage csrf/>}.into_any(); }
     if path=="/ayra-agent" { return view!{<AyraAgentPage csrf/>}.into_any(); }
@@ -2622,10 +2768,15 @@ pub fn App() -> impl IntoView {
         match api::<AuthResponse>("GET", "/api/auth/me", None, None).await {
             Ok((_, response)) if response.authenticated => {
                 if let Some(user) = response.user.clone() {
-                    if user.role == "franchise" {
+                    if user.role == "franchise" || user.role == "franchise_manager" {
                         if let Some(window) = web_sys::window() {
                             if let Ok(path) = window.location().pathname() {
-                                if path != "/franchise" && path != "/franchise/" && path != "/influencers" {
+                                let allowed = if user.role == "franchise_manager" {
+                                    path == "/franchise" || path == "/franchise/"
+                                } else {
+                                    path == "/franchise" || path == "/franchise/" || path == "/influencers"
+                                };
+                                if !allowed {
                                     let _ = window.location().set_href("/franchise");
                                 }
                             }
@@ -2757,6 +2908,43 @@ fn speech_result_text(event: &wasm_bindgen::JsValue) -> String {
     let start=js_sys::Reflect::get(event,&"resultIndex".into()).ok().and_then(|value|value.as_f64()).unwrap_or(0.0) as usize;
     (start..length).filter_map(|index| {
         let result=js_sys::Reflect::get(&results,&index.into()).ok()?;
+fn trigger_franchise_download(filename: &str, mime: &str, content_base64: &str) -> Result<(), String> {
+    let bytes = BASE64
+        .decode(content_base64)
+        .map_err(|_| "file content returned by the server is invalid".to_owned())?;
+    let bytes = js_sys::Uint8Array::from(bytes.as_slice());
+    let parts = js_sys::Array::new();
+    parts.push(bytes.as_ref());
+    let options = BlobPropertyBag::new();
+    options.set_type(mime);
+    let blob = Blob::new_with_u8_array_sequence_and_options(parts.as_ref(), &options)
+        .map_err(|_| "could not prepare downloaded file".to_owned())?;
+    let url = Url::create_object_url_with_blob(&blob)
+        .map_err(|_| "could not create download URL".to_owned())?;
+    let window = web_sys::window().ok_or_else(|| "browser unavailable".to_owned())?;
+    let document = window
+        .document()
+        .ok_or_else(|| "document unavailable".to_owned())?;
+    let anchor = document
+        .create_element("a")
+        .map_err(|_| "download link unavailable".to_owned())?
+        .dyn_into::<web_sys::HtmlAnchorElement>()
+        .map_err(|_| "download link unavailable".to_owned())?;
+    anchor.set_href(&url);
+    anchor.set_download(filename);
+    let cleanup = Closure::once_into_js(move || {
+        let _ = Url::revoke_object_url(&url);
+    });
+    let cleanup = cleanup
+        .dyn_ref::<js_sys::Function>()
+        .ok_or_else(|| "download cleanup could not be scheduled".to_owned())?;
+    window
+        .set_timeout_with_callback_and_timeout_and_arguments_0(cleanup, 30_000)
+        .map_err(|_| "download cleanup could not be scheduled".to_owned())?;
+    anchor.click();
+    Ok(())
+}
+
         if !js_sys::Reflect::get(&result,&"isFinal".into()).ok().and_then(|value|value.as_bool()).unwrap_or(true) { return None; }
         let alternative=js_sys::Reflect::get(&result,&0.into()).ok()?;
         js_sys::Reflect::get(&alternative,&"transcript".into()).ok()?.as_string().map(|text|text.trim().to_owned()).filter(|text|!text.is_empty())
