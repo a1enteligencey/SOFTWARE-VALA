@@ -266,7 +266,7 @@ fn route()->String{web_sys::window().and_then(|w|w.location().pathname().ok()).u
 }
 
 #[component] fn Sidebar(role: String)->impl IntoView{
- let items=if role=="boss" { vec![("Boss Approval","/boss","✓")]} else { vec![("Overview","/","⌂"),("Boss Approval","/boss","✓"),("AYRA AI CEO","/ceo","AI"),("Tenants & Roles","/super-admin/tenants","T"),("Development","/development","D"),("Ayra Agent","/ayra-agent","A"),("Factory","/factory","F"),("Browser AI","/browser-ai","B"),("Git","/git","G"),("Deploy","/deploy","↗"),("Marketplace","/marketplace","M"),("Leads","/leads","L"),("Support","/support","S"),("Settings","/settings","⚙"),("SEO","/seo","S")]}; let current=route();
+ let items=if role=="boss" { vec![("Boss Approval","/boss","✓")]} else { vec![("Overview","/","⌂"),("Boss Approval","/boss","✓"),("AYRA AI CEO","/ceo","AI"),("Tenants & Roles","/super-admin/tenants","T"),("Devices","/super-admin/devices","D"),("Development","/development","D"),("Ayra Agent","/ayra-agent","A"),("Factory","/factory","F"),("Browser AI","/browser-ai","B"),("Git","/git","G"),("Deploy","/deploy","↗"),("Marketplace","/marketplace","M"),("Leads","/leads","L"),("Support","/support","S"),("Settings","/settings","⚙"),("SEO","/seo","S")]}; let current=route();
  view!{<aside class="sidebar"><Brand/><nav>{items.into_iter().map(|(label,path,icon)|{let active=current==path|| (path=="/"&&current=="/");view!{<a class=if active{"nav-item active"}else{"nav-item"} href=path><span class="nav-icon">{icon}</span><span>{label}</span>{if path!="/"&&matches!(path,"/development"|"/marketplace"|"/leads"|"/support"|"/settings"){view!{<small>"Phase 2"</small>}.into_any()}else{().into_any()}}</a>}}).collect_view()}</nav><div class="sidebar-foot"><span class="status-dot success"></span><span>"Secure session"</span></div></aside>}
 }
 
@@ -284,7 +284,7 @@ fn Topbar(role: String, active_tool: RwSignal<String>, language: RwSignal<String
         <header class="topbar">
             <div class="topbar-title">
                 <span class="eyebrow">"CONTROL CENTER"</span>
-                <h1>{move||match route().as_str(){"/boss"=>"Boss Approval", "/ceo"=>"AYRA AI CEO Control", "/super-admin/tenants"=>"Tenants & Roles", "/development"=>"Development", "/factory"=>"Factory", "/browser-ai"=>"Browser AI", "/git"=>"Git", "/deploy"=>"Deploy & Monitor", "/cybersecurity"=>"Cybersecurity", "/influencers"=>"Influencer Management", _=>"Super Admin Overview"}}</h1>
+                <h1>{move||match route().as_str(){"/boss"=>"Boss Approval", "/ceo"=>"AYRA AI CEO Control", "/super-admin/tenants"=>"Tenants & Roles", "/super-admin/devices"=>"Devices & Pairing", "/development"=>"Development", "/factory"=>"Factory", "/browser-ai"=>"Browser AI", "/git"=>"Git", "/deploy"=>"Deploy & Monitor", "/cybersecurity"=>"Cybersecurity", "/influencers"=>"Influencer Management", _=>"Super Admin Overview"}}</h1>
             </div>
             <div class="topbar-actions" aria-label="Global actions">
                 <span class="ayra-status-chip" role="status"><span class="status-dot success"></span>{move||status.get()}</span>
@@ -548,6 +548,181 @@ fn load_tenants_page(
             Err(message) => error.set(message),
         }
     });
+}
+
+#[derive(Clone, serde::Deserialize)]
+struct DeviceAdminEntry {
+    id: String,
+    tenant_id: String,
+    user_id: String,
+    hardware_hash: String,
+    entitlement: String,
+    status: String,
+    paired_at: i64,
+    last_seen: i64,
+    revoked_at: Option<i64>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+struct PairingRequestEntry {
+    id: String,
+    created_at: i64,
+    expires_at: i64,
+}
+
+fn load_device_admin(
+    devices: RwSignal<Vec<DeviceAdminEntry>>,
+    requests: RwSignal<Vec<PairingRequestEntry>>,
+    error: RwSignal<String>,
+) {
+    spawn_local(async move {
+        match api::<Vec<DeviceAdminEntry>>("GET", "/api/super-admin/devices", None, None).await {
+            Ok((_, rows)) => devices.set(rows),
+            Err(message) => error.set(message),
+        }
+        match api::<Vec<PairingRequestEntry>>(
+            "GET",
+            "/api/super-admin/device-pairings",
+            None,
+            None,
+        )
+        .await
+        {
+            Ok((_, rows)) => requests.set(rows),
+            Err(message) => error.set(message),
+        }
+    });
+}
+
+fn device_action(
+    id: String,
+    action: &'static str,
+    csrf: String,
+    devices: RwSignal<Vec<DeviceAdminEntry>>,
+    requests: RwSignal<Vec<PairingRequestEntry>>,
+    error: RwSignal<String>,
+) {
+    let url = format!("/api/super-admin/devices/{id}/{action}");
+    let body = (action == "revoke").then(|| json!({"reason": "admin_revoked"}).to_string());
+    spawn_local(async move {
+        match api::<serde_json::Value>("POST", &url, body.as_deref(), Some(&csrf)).await {
+            Ok(_) => load_device_admin(devices, requests, error),
+            Err(message) => error.set(message),
+        }
+    });
+}
+
+#[component]
+fn DevicesPage(csrf: RwSignal<String>) -> impl IntoView {
+    let devices = RwSignal::new(Vec::<DeviceAdminEntry>::new());
+    let requests = RwSignal::new(Vec::<PairingRequestEntry>::new());
+    let error = RwSignal::new(String::new());
+    let user_code = RwSignal::new(String::new());
+    let tenant_id = RwSignal::new(String::new());
+    let user_id = RwSignal::new(String::new());
+    let entitlement = RwSignal::new("trial".to_owned());
+    load_device_admin(devices, requests, error);
+
+    let approve = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        let body = json!({
+            "user_code": user_code.get().trim().to_uppercase(),
+            "tenant_id": tenant_id.get().trim(),
+            "user_id": user_id.get().trim(),
+            "entitlement": entitlement.get()
+        })
+        .to_string();
+        let token = csrf.get();
+        spawn_local(async move {
+            match api::<serde_json::Value>(
+                "POST",
+                "/api/super-admin/device-pairings/approve",
+                Some(&body),
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {
+                    user_code.set(String::new());
+                    load_device_admin(devices, requests, error);
+                }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+
+    view! {
+        <div class="page">
+            <div class="page-heading">
+                <div>
+                    <span class="eyebrow">"DEVICE PROTECTION"</span>
+                    <h2>"Devices & Pairing"</h2>
+                    <p>"Approve one-time pairing codes, inspect device leases, and pause or revoke access."</p>
+                </div>
+            </div>
+            <p class="dashboard-error" role="alert">{move || error.get()}</p>
+            <div class="content-grid">
+                <article class="panel-card">
+                    <h3>"Approve a device"</h3>
+                    <p class="hint">"Ask the device owner for the 8-character code shown in their client. Codes expire in 10 minutes and can be used once."</p>
+                    <form class="stack-form" on:submit=approve>
+                        <label><span>"Pairing code"</span><input maxlength="8" autocomplete="off" prop:value=move || user_code.get() on:input=move |event| user_code.set(event_target_value(&event).to_uppercase()) required/></label>
+                        <label><span>"Tenant ID"</span><input prop:value=move || tenant_id.get() on:input=move |event| tenant_id.set(event_target_value(&event)) required/></label>
+                        <label><span>"User ID"</span><input prop:value=move || user_id.get() on:input=move |event| user_id.set(event_target_value(&event)) required/></label>
+                        <label><span>"Entitlement"</span><select prop:value=move || entitlement.get() on:change=move |event| entitlement.set(event_target_value(&event))><option value="trial">"24-hour trial"</option><option value="paid">"Paid (admin verified)"</option></select></label>
+                        <button class="primary-button">"Approve pairing"</button>
+                    </form>
+                </article>
+                <article class="panel-card">
+                    <h3>"Pending requests"</h3>
+                    {move || if requests.get().is_empty() {
+                        view! { <p>"No pending pairing requests."</p> }.into_any()
+                    } else {
+                        requests.get().into_iter().map(|request| view! {
+                            <div class="record-row">
+                                <span>{format!("Request {}", request.id)}</span>
+                                <small>{format!("Created {} · expires {}", request.created_at, request.expires_at)}</small>
+                            </div>
+                        }).collect_view().into_any()
+                    }}
+                </article>
+            </div>
+            <article class="panel-card">
+                <h3>"Paired devices"</h3>
+                <button type="button" class="secondary-button" on:click=move |_| load_device_admin(devices, requests, error)>"Refresh devices"</button>
+                {move || if devices.get().is_empty() {
+                    view! { <p>"No paired devices."</p> }.into_any()
+                } else {
+                    devices.get().into_iter().map(|device| {
+                        let pause_id = device.id.clone();
+                        let resume_id = device.id.clone();
+                        let revoke_id = device.id.clone();
+                        let state = device.status.clone();
+                        view! {
+                            <div class="record-row device-record">
+                                <div>
+                                    <strong>{device.id.clone()}</strong>
+                                    <span>{format!("{} · {} · tenant {} · user {}", device.status, device.entitlement, device.tenant_id, device.user_id)}</span>
+                                    <small>{format!("paired {} · last heartbeat {} · fingerprint {}", device.paired_at, device.last_seen, device.hardware_hash)}</small>
+                                    {device.revoked_at.map(|stamp| view! { <small>{format!("revoked {stamp}")}</small> })}
+                                </div>
+                                <div class="device-actions">
+                                    {if state == "active" {
+                                        view! { <button type="button" class="secondary-button" on:click=move |_| device_action(pause_id.clone(), "pause", csrf.get(), devices, requests, error)>"Pause"</button> }.into_any()
+                                    } else if state == "paused" {
+                                        view! { <button type="button" class="secondary-button" on:click=move |_| device_action(resume_id.clone(), "resume", csrf.get(), devices, requests, error)>"Resume"</button> }.into_any()
+                                    } else { ().into_any() }}
+                                    {if state != "revoked" {
+                                        view! { <button type="button" class="secondary-button" on:click=move |_| device_action(revoke_id.clone(), "revoke", csrf.get(), devices, requests, error)>"Revoke"</button> }.into_any()
+                                    } else { ().into_any() }}
+                                </div>
+                            </div>
+                        }
+                    }).collect_view().into_any()
+                }}
+            </article>
+        </div>
+    }
 }
 
 #[component]
@@ -2213,6 +2388,7 @@ fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{
                     "/boss"=>view!{<BossPage csrf/>}.into_any(),
                     "/ceo"=>view!{<CeoPage csrf/>}.into_any(),
                     "/super-admin/tenants"=>view!{<TenantsPage csrf/>}.into_any(),
+                    "/super-admin/devices"=>view!{<DevicesPage csrf/>}.into_any(),
                     "/factory"=>view!{<FactoryPage csrf/>}.into_any(),
                     "/browser-ai"=>view!{<BrowserAiPage/>}.into_any(),
                     "/git"=>view!{<GitPage/>}.into_any(),

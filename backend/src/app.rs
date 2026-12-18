@@ -315,7 +315,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ceo/overview",get(ceo_overview)).route("/api/ceo/refresh-checks",post(ceo_refresh)).route("/api/ceo/registry",get(ceo_registry).post(ceo_registry_upsert))
         .route("/api/super-admin/tenants",get(tenants).post(create_tenant)).route("/api/super-admin/users",get(users).post(create_user))
         .route("/api/ceo",get(not_implemented)).route("/api/development",get(not_implemented)).route("/api/marketplace",get(not_implemented)).route("/api/leads",get(not_implemented)).route("/api/support",get(not_implemented))
-        .with_state(state.clone()).merge(crate::development::router(state.clone())).merge(crate::ayra::router(state.clone())).merge(crate::agent::router(state.clone())).merge(crate::panel::router(state.clone())).merge(crate::portals::router(state.clone())).merge(crate::operations::router(state.clone())).merge(crate::security::router(state.clone())).merge(crate::influencers::router(state))
+        .with_state(state.clone()).merge(crate::development::router(state.clone())).merge(crate::ayra::router(state.clone())).merge(crate::agent::router(state.clone())).merge(crate::panel::router(state.clone())).merge(crate::portals::router(state.clone())).merge(crate::operations::router(state.clone())).merge(crate::security::router(state.clone())).merge(crate::influencers::router(state.clone())).merge(crate::devices::router(state))
         .layer(cors_layer()).layer(TraceLayer::new_for_http())
 }
 

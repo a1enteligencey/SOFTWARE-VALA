@@ -171,5 +171,6 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_sessions_admin ON sessions(admin_id);").execute(db).await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);").execute(db).await?;
     }
+    crate::devices::migrate(db).await?;
     Ok(())
 }

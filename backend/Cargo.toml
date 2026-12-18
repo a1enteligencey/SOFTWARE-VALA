@@ -25,6 +25,7 @@ futures-util = "0.3.34"
 base64 = "0.23.1"
 chacha20poly1305 = "0.10"
 rand = "0.8"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
 tempfile = "3.27.0"
 ct2rs = { version = "=0.9.22", default-features = false, features = ["sentencepiece", "dnnl"] }
 transcribe-rs = { version = "0.3.12", features = ["whisper-cpp"] }

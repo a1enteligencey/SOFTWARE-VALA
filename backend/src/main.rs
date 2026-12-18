@@ -2,6 +2,7 @@ mod app;
 mod audit;
 mod auth;
 mod db;
+mod devices;
 mod development;
 mod ayra;
 mod agent;
@@ -24,6 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "ayraai_backend=info,tower_http=info".into()))
         .init();
     let state = state::AppState::from_env().await?;
+    tokio::spawn(devices::maintenance_loop(state.db.clone()));
     let app = app::router(state.clone());
     let addr = std::env::var("AYRAAI_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
