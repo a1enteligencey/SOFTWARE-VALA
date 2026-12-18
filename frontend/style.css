@@ -493,6 +493,13 @@ input:focus,textarea:focus,select:focus { border-color:var(--cyan); box-shadow:0
   font-size:12px;
   letter-spacing:.12em;
 }
+.franchise-home-nav {
+  display:flex;
+  margin:12px 0;
+}
+.franchise-home-nav a {
+  text-decoration:none;
+}
 .pairing-code {
   margin:12px 0;
   padding:10px 12px;

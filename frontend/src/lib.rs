@@ -1941,6 +1941,11 @@ fn TenantPortal(csrf: RwSignal<String>, actor: AuthUser) -> impl IntoView {
                         <p>{format!("Signed in as {} · {}", actor.email, actor.role)}</p>
                     </div>
                 </div>
+                {if matches!(actor.role.as_str(), "franchise" | "franchise_manager") { view! {
+                    <nav class="franchise-home-nav" aria-label="Franchise navigation">
+                        <a class="secondary-button" href="/franchise" aria-current="page">"Franchise Home"</a>
+                    </nav>
+                }.into_any() } else { ().into_any() }}
                 {if matches!(actor.role.as_str(), "reseller" | "franchise" | "franchise_manager") { view! { <a class="secondary-button tenant-influencer-link" href="/influencers">"Influencer Management"</a> }.into_any() } else { ().into_any() }}
                 <p class="dashboard-error" role="alert">{move || error.get()}</p>
                 <p class="dev-notice" role="status">{move || notice.get()}</p>
@@ -2615,7 +2620,21 @@ pub fn App() -> impl IntoView {
     spawn_local(async move {
         if let Ok(token) = load_csrf().await { csrf.set(token); }
         match api::<AuthResponse>("GET", "/api/auth/me", None, None).await {
-            Ok((_, response)) if response.authenticated => { actor.set(response.user); screen.set(Screen::App); }
+            Ok((_, response)) if response.authenticated => {
+                if let Some(user) = response.user.clone() {
+                    if user.role == "franchise" {
+                        if let Some(window) = web_sys::window() {
+                            if let Ok(path) = window.location().pathname() {
+                                if path != "/franchise" && path != "/franchise/" && path != "/influencers" {
+                                    let _ = window.location().set_href("/franchise");
+                                }
+                            }
+                        }
+                    }
+                }
+                actor.set(response.user);
+                screen.set(Screen::App);
+            }
             _ => match api::<SetupStatus>("GET", "/api/auth/status", None, None).await {
                 Ok((_, status)) => screen.set(if status.setup_required { Screen::Setup } else { Screen::Login }),
                 Err(message) => { error.set(message); screen.set(Screen::Login); }
