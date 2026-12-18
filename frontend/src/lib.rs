@@ -1757,6 +1757,11 @@ fn FranchiseKeyRowView(
                 </button>
             </Show>
             <button type="button" class="secondary-button" on:click=move |_| {
+                let confirmed = web_sys::window()
+                    .is_some_and(|window| window.confirm_with_message("Delete this key? This cannot be undone.").unwrap_or(false));
+                if !confirmed {
+                    return;
+                }
                 let id = delete_id.clone();
                 let token = csrf.get();
                 spawn_local(async move {
