@@ -1,6 +1,6 @@
 use crate::{auth, state::AppState};
-use argon2::{Argon2, PasswordHasher};
 use argon2::password_hash::{rand_core::OsRng, SaltString};
+use argon2::{Argon2, PasswordHasher};
 use axum::body::Body;
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -9,12 +9,12 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use base64::{engine::general_purpose::STANDARD, Engine};
 use ayraai_shared::{
     ApiError, AuthUser, CreateTenantClientRequest, CreateTenantProjectRequest,
-    CreateTenantTaskRequest, DevelopmentProjectEntry, DevelopmentTaskEntry, TenantDashboardResponse,
-    TenantEntry, TenantTaskEntry,
+    CreateTenantTaskRequest, DevelopmentProjectEntry, DevelopmentTaskEntry,
+    TenantDashboardResponse, TenantEntry, TenantTaskEntry,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Utc;
 use serde::Deserialize;
 use sqlx::Row;
@@ -24,7 +24,12 @@ const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 const MAX_AVATAR_JSON_BYTES: usize = 3 * 1024 * 1024;
 
 fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<ApiError>) {
-    (status, Json(ApiError { error: message.to_owned() }))
+    (
+        status,
+        Json(ApiError {
+            error: message.to_owned(),
+        }),
+    )
 }
 
 fn now() -> String {
@@ -35,11 +40,17 @@ async fn tenant_context(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(AuthUser, TenantEntry), (StatusCode, Json<ApiError>)> {
-    let actor = auth::require_roles(state, headers, &["reseller", "franchise", "client"]).await?;
+    let actor = auth::require_roles(
+        state,
+        headers,
+        &["reseller", "franchise", "franchise_manager", "client"],
+    )
+    .await?;
     let row = sqlx::query(
         "SELECT t.id,t.name,t.type,t.owner_email,t.parent_id,t.status,t.created_at \
          FROM users u JOIN tenants t ON t.id=u.tenant_id \
-         WHERE u.id=? AND u.status='active' AND t.status='active' AND t.type=u.role",
+         WHERE u.id=? AND u.status='active' AND t.status='active'
+           AND (t.type=u.role OR (u.role='franchise_manager' AND t.type='franchise'))",
     )
     .bind(&actor.id)
     .fetch_optional(&state.db)
@@ -135,7 +146,12 @@ async fn tenant_dashboard(
         created_at: row.get("created_at"),
     })
     .collect();
-    Ok(Json(TenantDashboardResponse { tenant, children, projects, tasks }))
+    Ok(Json(TenantDashboardResponse {
+        tenant,
+        children,
+        projects,
+        tasks,
+    }))
 }
 
 async fn create_client(
@@ -144,8 +160,17 @@ async fn create_client(
     Json(request): Json<CreateTenantClientRequest>,
 ) -> Result<(StatusCode, Json<TenantEntry>), (StatusCode, Json<ApiError>)> {
     let (actor, parent) = tenant_context(&state, &headers).await?;
+    if actor.role == "franchise_manager" {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "franchise managers cannot create owner-level child tenants",
+        ));
+    }
     if parent.tenant_type == "client" {
-        return Err(api_error(StatusCode::FORBIDDEN, "client tenants cannot create child tenants"));
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "client tenants cannot create child tenants",
+        ));
     }
     if !auth::validate_csrf(&headers) {
         return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
@@ -154,22 +179,37 @@ async fn create_client(
     let email = request.owner_email.trim().to_lowercase();
     let email_parts: Vec<_> = email.split('@').collect();
     if name.is_empty() || name.len() > 120 {
-        return Err(api_error(StatusCode::BAD_REQUEST, "client name must be 1-120 characters"));
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "client name must be 1-120 characters",
+        ));
     }
     if email_parts.len() != 2 || email_parts[0].is_empty() || !email_parts[1].contains('.') {
-        return Err(api_error(StatusCode::BAD_REQUEST, "valid owner email required"));
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "valid owner email required",
+        ));
     }
     if request.password.len() < 12 {
-        return Err(api_error(StatusCode::BAD_REQUEST, "password must be at least 12 characters"));
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "password must be at least 12 characters",
+        ));
     }
     let password_hash = Argon2::default()
-        .hash_password(request.password.as_bytes(), &SaltString::generate(&mut OsRng))
+        .hash_password(
+            request.password.as_bytes(),
+            &SaltString::generate(&mut OsRng),
+        )
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed"))?
         .to_string();
     let id = Uuid::new_v4().to_string();
     let user_id = Uuid::new_v4().to_string();
     let created_at = now();
-    let mut transaction = state.db.begin().await
+    let mut transaction = state
+        .db
+        .begin()
+        .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     sqlx::query(
         "INSERT INTO tenants(id,name,type,owner_email,parent_id,status,created_at) \
@@ -204,17 +244,24 @@ async fn create_client(
     )
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
-    transaction.commit().await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "client tenant creation failed"))?;
-    Ok((StatusCode::CREATED, Json(TenantEntry {
-        id,
-        name: name.to_owned(),
-        tenant_type: "client".to_owned(),
-        owner_email: email,
-        parent_id: Some(parent.id),
-        status: "active".to_owned(),
-        created_at,
-    })))
+    transaction.commit().await.map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "client tenant creation failed",
+        )
+    })?;
+    Ok((
+        StatusCode::CREATED,
+        Json(TenantEntry {
+            id,
+            name: name.to_owned(),
+            tenant_type: "client".to_owned(),
+            owner_email: email,
+            parent_id: Some(parent.id),
+            status: "active".to_owned(),
+            created_at,
+        }),
+    ))
 }
 
 async fn create_project(
@@ -228,11 +275,17 @@ async fn create_project(
     }
     let name = request.name.trim();
     if name.is_empty() || name.len() > 120 {
-        return Err(api_error(StatusCode::BAD_REQUEST, "project name must be 1-120 characters"));
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "project name must be 1-120 characters",
+        ));
     }
     let id = Uuid::new_v4().to_string();
     let created_at = now();
-    let mut transaction = state.db.begin().await
+    let mut transaction = state
+        .db
+        .begin()
+        .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     sqlx::query(
         "INSERT INTO projects(id,name,owner_email,tenant_id,status,created_at) \
@@ -245,7 +298,12 @@ async fn create_project(
     .bind(&created_at)
     .execute(&mut *transaction)
     .await
-    .map_err(|_| api_error(StatusCode::CONFLICT, "project name already exists for this owner"))?;
+    .map_err(|_| {
+        api_error(
+            StatusCode::CONFLICT,
+            "project name already exists for this owner",
+        )
+    })?;
     crate::audit::record(
         &mut transaction,
         "tenant.project.created",
@@ -255,14 +313,19 @@ async fn create_project(
     )
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
-    transaction.commit().await
+    transaction
+        .commit()
+        .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "project creation failed"))?;
-    Ok((StatusCode::CREATED, Json(DevelopmentProjectEntry {
-        id,
-        name: name.to_owned(),
-        status: "active".to_owned(),
-        created_at,
-    })))
+    Ok((
+        StatusCode::CREATED,
+        Json(DevelopmentProjectEntry {
+            id,
+            name: name.to_owned(),
+            status: "active".to_owned(),
+            created_at,
+        }),
+    ))
 }
 
 async fn create_task(
@@ -289,14 +352,23 @@ async fn create_task(
     let project_id: String = project.get("id");
     let title = request.title.trim();
     if title.is_empty() || title.len() > 500 {
-        return Err(api_error(StatusCode::BAD_REQUEST, "task title must be 1-500 characters"));
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "task title must be 1-500 characters",
+        ));
     }
-    let description = request.description.as_deref()
-        .map(str::trim).filter(|value| !value.is_empty())
+    let description = request
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .map(|value| value.chars().take(4000).collect::<String>());
     let id = Uuid::new_v4().to_string();
     let timestamp = now();
-    let mut transaction = state.db.begin().await
+    let mut transaction = state
+        .db
+        .begin()
+        .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     sqlx::query(
         "INSERT INTO tasks(id,project_id,title,description,status,note,created_by,created_at,updated_at) \
@@ -317,26 +389,34 @@ async fn create_task(
         "task.queued",
         Some(&actor.email),
         "success",
-        Some(&format!("project={project_id} task={id} tenant={}", tenant.id)),
+        Some(&format!(
+            "project={project_id} task={id} tenant={}",
+            tenant.id
+        )),
     )
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
-    transaction.commit().await
+    transaction
+        .commit()
+        .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "task queue save failed"))?;
-    Ok((StatusCode::CREATED, Json(DevelopmentTaskEntry {
-        id,
-        project_id,
-        title: title.to_owned(),
-        description,
-        status: "queued".to_owned(),
-        note: Some("Queued for AYRA task runner.".to_owned()),
-        scheduled_for: None,
-        started_at: None,
-        completed_at: None,
-        retries: 0,
-        created_at: timestamp.clone(),
-        updated_at: timestamp,
-    })))
+    Ok((
+        StatusCode::CREATED,
+        Json(DevelopmentTaskEntry {
+            id,
+            project_id,
+            title: title.to_owned(),
+            description,
+            status: "queued".to_owned(),
+            note: Some("Queued for AYRA task runner.".to_owned()),
+            scheduled_for: None,
+            started_at: None,
+            completed_at: None,
+            retries: 0,
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+        }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -349,7 +429,9 @@ fn accepted_avatar_mime(mime_type: &str, data: &[u8]) -> Option<&'static str> {
     match mime_type {
         "image/png" if data.starts_with(b"\x89PNG\r\n\x1a\n") => Some("image/png"),
         "image/jpeg" if data.starts_with(&[0xff, 0xd8, 0xff]) => Some("image/jpeg"),
-        "image/webp" if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" => Some("image/webp"),
+        "image/webp" if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" => {
+            Some("image/webp")
+        }
         _ => None,
     }
 }
@@ -360,14 +442,23 @@ async fn get_avatar(
 ) -> Result<Response, (StatusCode, Json<ApiError>)> {
     let (actor, tenant) = tenant_context(&state, &headers).await?;
     if tenant.tenant_type == "client" {
-        return Err(api_error(StatusCode::FORBIDDEN, "profile photo is not available for this role"));
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "profile photo is not available for this role",
+        ));
     }
-    let row = sqlx::query("SELECT avatar_mime,avatar_data FROM users WHERE id=? AND status='active'")
-        .bind(&actor.id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo unavailable"))?
-        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "authentication required"))?;
+    let row =
+        sqlx::query("SELECT avatar_mime,avatar_data FROM users WHERE id=? AND status='active'")
+            .bind(&actor.id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "profile photo unavailable",
+                )
+            })?
+            .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "authentication required"))?;
     let mime: Option<String> = row.get("avatar_mime");
     let data: Option<Vec<u8>> = row.get("avatar_data");
     let Some((mime, data)) = mime.zip(data) else {
@@ -375,13 +466,25 @@ async fn get_avatar(
         *response.status_mut() = StatusCode::NO_CONTENT;
         return Ok(response);
     };
-    let mime = accepted_avatar_mime(&mime, &data)
-        .ok_or_else(|| api_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "stored profile photo is invalid"))?;
+    let mime = accepted_avatar_mime(&mime, &data).ok_or_else(|| {
+        api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "stored profile photo is invalid",
+        )
+    })?;
     let mut response = Response::new(Body::from(data));
     *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    response.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     Ok(response)
 }
 
@@ -392,35 +495,69 @@ async fn upload_avatar(
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
     let (actor, tenant) = tenant_context(&state, &headers).await?;
     if tenant.tenant_type == "client" {
-        return Err(api_error(StatusCode::FORBIDDEN, "profile photo is not available for this role"));
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "profile photo is not available for this role",
+        ));
     }
     if !auth::validate_csrf(&headers) {
         return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
     }
-    let data = STANDARD.decode(request.data_base64.as_bytes())
+    let data = STANDARD
+        .decode(request.data_base64.as_bytes())
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "profile photo data is invalid"))?;
     if data.is_empty() || data.len() > MAX_AVATAR_BYTES {
-        return Err(api_error(StatusCode::PAYLOAD_TOO_LARGE, "profile photo must be between 1 byte and 2 MiB"));
+        return Err(api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "profile photo must be between 1 byte and 2 MiB",
+        ));
     }
-    let mime = accepted_avatar_mime(&request.mime_type, &data)
-        .ok_or_else(|| api_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "use a valid PNG, JPEG, or WebP image"))?;
-    let mut transaction = state.db.begin().await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo could not be saved"))?;
-    let updated = sqlx::query("UPDATE users SET avatar_mime=?,avatar_data=? WHERE id=? AND status='active'")
-        .bind(mime)
-        .bind(&data)
-        .bind(&actor.id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo could not be saved"))?;
+    let mime = accepted_avatar_mime(&request.mime_type, &data).ok_or_else(|| {
+        api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "use a valid PNG, JPEG, or WebP image",
+        )
+    })?;
+    let mut transaction = state.db.begin().await.map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "profile photo could not be saved",
+        )
+    })?;
+    let updated =
+        sqlx::query("UPDATE users SET avatar_mime=?,avatar_data=? WHERE id=? AND status='active'")
+            .bind(mime)
+            .bind(&data)
+            .bind(&actor.id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "profile photo could not be saved",
+                )
+            })?;
     if updated.rows_affected() != 1 {
-        return Err(api_error(StatusCode::UNAUTHORIZED, "active account required"));
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "active account required",
+        ));
     }
-    crate::audit::record(&mut transaction, "profile.avatar.updated", Some(&actor.email), "success", None)
-        .await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
-    transaction.commit().await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo could not be saved"))?;
+    crate::audit::record(
+        &mut transaction,
+        "profile.avatar.updated",
+        Some(&actor.email),
+        "success",
+        None,
+    )
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await.map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "profile photo could not be saved",
+        )
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -430,26 +567,53 @@ async fn delete_avatar(
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
     let (actor, tenant) = tenant_context(&state, &headers).await?;
     if tenant.tenant_type == "client" {
-        return Err(api_error(StatusCode::FORBIDDEN, "profile photo is not available for this role"));
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "profile photo is not available for this role",
+        ));
     }
     if !auth::validate_csrf(&headers) {
         return Err(api_error(StatusCode::FORBIDDEN, "invalid CSRF token"));
     }
-    let mut transaction = state.db.begin().await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo could not be removed"))?;
-    let updated = sqlx::query("UPDATE users SET avatar_mime=NULL,avatar_data=NULL WHERE id=? AND status='active'")
-        .bind(&actor.id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo could not be removed"))?;
+    let mut transaction = state.db.begin().await.map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "profile photo could not be removed",
+        )
+    })?;
+    let updated = sqlx::query(
+        "UPDATE users SET avatar_mime=NULL,avatar_data=NULL WHERE id=? AND status='active'",
+    )
+    .bind(&actor.id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "profile photo could not be removed",
+        )
+    })?;
     if updated.rows_affected() != 1 {
-        return Err(api_error(StatusCode::UNAUTHORIZED, "active account required"));
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "active account required",
+        ));
     }
-    crate::audit::record(&mut transaction, "profile.avatar.removed", Some(&actor.email), "success", None)
-        .await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
-    transaction.commit().await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "profile photo could not be removed"))?;
+    crate::audit::record(
+        &mut transaction,
+        "profile.avatar.removed",
+        Some(&actor.email),
+        "success",
+        None,
+    )
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit log write failed"))?;
+    transaction.commit().await.map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "profile photo could not be removed",
+        )
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -473,19 +637,33 @@ pub fn router(state: AppState) -> Router {
 mod tests {
     use super::*;
     use crate::{app, db};
-    use axum::{body::{to_bytes, Body}, http::{Method, Request}};
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Method, Request},
+    };
     use std::{collections::HashMap, sync::Arc};
     use tempfile::TempDir;
     use tokio::sync::Mutex;
     use tower::ServiceExt;
 
     async fn test_state(root: &TempDir) -> AppState {
-        let db = db::connect(root.path().join("portals.db").to_str().unwrap()).await.unwrap();
+        let db = db::connect(root.path().join("portals.db").to_str().unwrap())
+            .await
+            .unwrap();
         db::migrate(&db).await.unwrap();
-        AppState { db, bootstrap_token: None, login_attempts: Arc::new(Mutex::new(HashMap::new())) }
+        AppState {
+            db,
+            bootstrap_token: None,
+            login_attempts: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
-    async fn seed_tenant(state: &AppState, role: &str, email: &str, parent_id: Option<&str>) -> (String, String) {
+    async fn seed_tenant(
+        state: &AppState,
+        role: &str,
+        email: &str,
+        parent_id: Option<&str>,
+    ) -> (String, String) {
         let tenant_id = Uuid::new_v4().to_string();
         let user_id = Uuid::new_v4().to_string();
         let session_id = Uuid::new_v4().to_string();
@@ -506,7 +684,10 @@ mod tests {
             .method(method)
             .uri(uri)
             .header("content-type", "application/json")
-            .header("cookie", format!("ayra_session={session}; ayra_csrf=test-token"))
+            .header(
+                "cookie",
+                format!("ayra_session={session}; ayra_csrf=test-token"),
+            )
             .header("x-csrf-token", "test-token")
             .body(Body::from(body.to_owned()))
             .unwrap()
@@ -525,34 +706,62 @@ mod tests {
             r#"{"name":"Client One","owner_email":"client@example.test","password":"long-enough-password"}"#,
         )).await.unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
-        let client: TenantEntry = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+        let client: TenantEntry =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap())
+                .unwrap();
         assert!(client.parent_id.is_some());
-        let response = app.clone().oneshot(request(
-            Method::POST,
-            "/api/auth/login",
-            &session,
-            r#"{"email":"client@example.test","password":"long-enough-password"}"#,
-        )).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/auth/login",
+                &session,
+                r#"{"email":"client@example.test","password":"long-enough-password"}"#,
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let login: ayraai_shared::AuthResponse = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+        let login: ayraai_shared::AuthResponse =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap())
+                .unwrap();
         assert_eq!(login.user.unwrap().role, "client");
 
-        let response = app.clone().oneshot(request(
-            Method::POST,
-            "/api/tenant/projects",
-            &session,
-            r#"{"name":"Portal project"}"#,
-        )).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/tenant/projects",
+                &session,
+                r#"{"name":"Portal project"}"#,
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
-        let project: DevelopmentProjectEntry = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+        let project: DevelopmentProjectEntry =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap())
+                .unwrap();
 
         let task_request = serde_json::json!({"project_id":project.id,"title":"Portal task","description":"MVP task"}).to_string();
-        let response = app.clone().oneshot(request(Method::POST, "/api/tenant/tasks", &session, &task_request)).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/tenant/tasks",
+                &session,
+                &task_request,
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
 
-        let response = app.oneshot(request(Method::GET, "/api/tenant/dashboard", &session, "")).await.unwrap();
+        let response = app
+            .oneshot(request(Method::GET, "/api/tenant/dashboard", &session, ""))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let dashboard: TenantDashboardResponse = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+        let dashboard: TenantDashboardResponse =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap())
+                .unwrap();
         assert_eq!(dashboard.children.len(), 1);
         assert_eq!(dashboard.projects.len(), 1);
         assert_eq!(dashboard.tasks.len(), 1);
@@ -577,9 +786,17 @@ mod tests {
         )).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let body = serde_json::json!({"project_id":other_project,"title":"Cross tenant task","description":null}).to_string();
-        let response = app.oneshot(request(Method::POST, "/api/tenant/tasks", &session, &body)).await.unwrap();
+        let response = app
+            .oneshot(request(Method::POST, "/api/tenant/tasks", &session, &body))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let project_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE tenant_id=?").bind(other_tenant).fetch_one(&state.db).await.unwrap();
+        let project_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE tenant_id=?")
+                .bind(other_tenant)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
         assert_eq!(project_count, 1);
     }
 
@@ -587,31 +804,86 @@ mod tests {
     async fn profile_avatar_is_validated_persisted_and_scoped_to_the_session_user() {
         let root = TempDir::new().unwrap();
         let state = test_state(&root).await;
-        let (tenant_id, session) = seed_tenant(&state, "franchise", "owner@example.test", None).await;
+        let (tenant_id, session) =
+            seed_tenant(&state, "franchise", "owner@example.test", None).await;
         let app = app::router(state.clone());
         let png = b"\x89PNG\r\n\x1a\nprofile-test";
         let body = serde_json::json!({
             "mime_type": "image/png",
             "data_base64": STANDARD.encode(png),
-        }).to_string();
-        let response = app.clone().oneshot(request(Method::POST, "/api/tenant/profile/avatar", &session, &body)).await.unwrap();
+        })
+        .to_string();
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/tenant/profile/avatar",
+                &session,
+                &body,
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
-        let response = app.clone().oneshot(request(Method::GET, "/api/tenant/profile/avatar", &session, "")).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/tenant/profile/avatar",
+                &session,
+                "",
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
-        assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap().as_ref(), png);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap().as_ref(),
+            png
+        );
 
         let (_, other_session) = seed_tenant(&state, "franchise", "other@example.test", None).await;
-        let response = app.clone().oneshot(request(Method::GET, "/api/tenant/profile/avatar", &other_session, "")).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/tenant/profile/avatar",
+                &other_session,
+                "",
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
-        let response = app.clone().oneshot(request(Method::DELETE, "/api/tenant/profile/avatar", &session, "")).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::DELETE,
+                "/api/tenant/profile/avatar",
+                &session,
+                "",
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        let response = app.oneshot(request(Method::GET, "/api/tenant/profile/avatar", &session, "")).await.unwrap();
+        let response = app
+            .oneshot(request(
+                Method::GET,
+                "/api/tenant/profile/avatar",
+                &session,
+                "",
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        let stored_tenant_id: String = sqlx::query_scalar("SELECT tenant_id FROM users WHERE email='owner@example.test'")
-            .fetch_one(&state.db).await.unwrap();
+        let stored_tenant_id: String =
+            sqlx::query_scalar("SELECT tenant_id FROM users WHERE email='owner@example.test'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
         assert_eq!(stored_tenant_id, tenant_id);
     }
 
@@ -624,15 +896,33 @@ mod tests {
         let mismatch = serde_json::json!({
             "mime_type": "image/png",
             "data_base64": STANDARD.encode(b"not an image"),
-        }).to_string();
-        let response = app.clone().oneshot(request(Method::POST, "/api/tenant/profile/avatar", &session, &mismatch)).await.unwrap();
+        })
+        .to_string();
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/tenant/profile/avatar",
+                &session,
+                &mismatch,
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
         let oversized = serde_json::json!({
             "mime_type": "image/png",
             "data_base64": STANDARD.encode([b"\x89PNG\r\n\x1a\n".as_slice(), &vec![0; MAX_AVATAR_BYTES]].concat()),
         }).to_string();
-        let response = app.oneshot(request(Method::POST, "/api/tenant/profile/avatar", &session, &oversized)).await.unwrap();
+        let response = app
+            .oneshot(request(
+                Method::POST,
+                "/api/tenant/profile/avatar",
+                &session,
+                &oversized,
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
@@ -652,10 +942,17 @@ mod tests {
 
         db::migrate(&state.db).await.unwrap();
 
-        let user_tenant: Option<String> = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id='legacy-user'")
-            .fetch_one(&state.db).await.unwrap();
-        let project_tenant: Option<String> = sqlx::query_scalar("SELECT tenant_id FROM projects WHERE id=?")
-            .bind(project_id).fetch_one(&state.db).await.unwrap();
+        let user_tenant: Option<String> =
+            sqlx::query_scalar("SELECT tenant_id FROM users WHERE id='legacy-user'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        let project_tenant: Option<String> =
+            sqlx::query_scalar("SELECT tenant_id FROM projects WHERE id=?")
+                .bind(project_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
         assert_eq!(user_tenant.as_deref(), Some(tenant_id.as_str()));
         assert_eq!(project_tenant.as_deref(), Some(tenant_id.as_str()));
     }
@@ -679,17 +976,25 @@ mod tests {
             "password":"long-enough-password",
             "role":"reseller",
             "tenant_id":tenant_id,
-        }).to_string();
-        let response = app.clone().oneshot(request(
-            Method::POST,
-            "/api/super-admin/users",
-            "admin-session",
-            &admin_email_request,
-        )).await.unwrap();
+        })
+        .to_string();
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/super-admin/users",
+                "admin-session",
+                &admin_email_request,
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let admin_user_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM users WHERE lower(email)='admin@example.test'",
-        ).fetch_one(&state.db).await.unwrap();
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
         assert_eq!(admin_user_count, 0);
 
         let response = app.clone().oneshot(request(
@@ -699,20 +1004,41 @@ mod tests {
             r#"{"email":"owner@example.test","password":"long-enough-password","role":"reseller","tenant_id":null}"#,
         )).await.unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
-        let membership: Option<String> = sqlx::query_scalar("SELECT tenant_id FROM users WHERE email='owner@example.test'")
-            .fetch_one(&state.db).await.unwrap();
+        let membership: Option<String> =
+            sqlx::query_scalar("SELECT tenant_id FROM users WHERE email='owner@example.test'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
         assert_eq!(membership.as_deref(), Some(tenant_id.as_str()));
 
-        let response = app.clone().oneshot(request(
-            Method::POST,
-            "/api/auth/login",
-            "admin-session",
-            r#"{"email":"owner@example.test","password":"long-enough-password"}"#,
-        )).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/auth/login",
+                "admin-session",
+                r#"{"email":"owner@example.test","password":"long-enough-password"}"#,
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let session = response.headers().get("set-cookie").unwrap().to_str().unwrap()
-            .split(';').next().unwrap().split_once('=').unwrap().1.to_owned();
-        let response = app.oneshot(request(Method::GET, "/api/tenant/dashboard", &session, "")).await.unwrap();
+        let session = response
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .split_once('=')
+            .unwrap()
+            .1
+            .to_owned();
+        let response = app
+            .oneshot(request(Method::GET, "/api/tenant/dashboard", &session, ""))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
 }

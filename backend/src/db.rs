@@ -1,16 +1,39 @@
-use sqlx::{sqlite::{SqliteConnectOptions, SqlitePoolOptions}, SqlitePool};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    SqlitePool,
+};
 use std::str::FromStr;
 
 pub async fn connect(path: &str) -> Result<SqlitePool, sqlx::Error> {
-    let options = SqliteConnectOptions::from_str(path)?.create_if_missing(true).journal_mode(sqlx::sqlite::SqliteJournalMode::Wal).synchronous(sqlx::sqlite::SqliteSynchronous::Normal);
-    SqlitePoolOptions::new().max_connections(5).connect_with(options).await
+    let options = SqliteConnectOptions::from_str(path)?
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal);
+    SqlitePoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
 }
 
-async fn add_column_if_missing(db: &SqlitePool, table: &str, column: &str, definition: &str) -> Result<(), sqlx::Error> {
-    let exists: bool = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?")
-        .bind(table).bind(column).fetch_one(db).await? > 0;
+async fn add_column_if_missing(
+    db: &SqlitePool,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), sqlx::Error> {
+    let exists: bool =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?")
+            .bind(table)
+            .bind(column)
+            .fetch_one(db)
+            .await?
+            > 0;
     if !exists {
-        sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}")).execute(db).await?;
+        sqlx::query(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))
+        .execute(db)
+        .await?;
     }
     Ok(())
 }
@@ -96,15 +119,51 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     );
     CREATE INDEX IF NOT EXISTS idx_ayra_memories_owner ON ayra_memories(owner_email, created_at DESC);"#).execute(db).await?;
 
-    add_column_if_missing(db, "boss_approvals", "description", "TEXT NOT NULL DEFAULT ''").await?;
-    add_column_if_missing(db, "boss_approvals", "requested_by", "TEXT NOT NULL DEFAULT 'unknown'").await?;
-    add_column_if_missing(db, "boss_approvals", "payload_json", "TEXT NOT NULL DEFAULT '{}'").await?;
+    add_column_if_missing(
+        db,
+        "boss_approvals",
+        "description",
+        "TEXT NOT NULL DEFAULT ''",
+    )
+    .await?;
+    add_column_if_missing(
+        db,
+        "boss_approvals",
+        "requested_by",
+        "TEXT NOT NULL DEFAULT 'unknown'",
+    )
+    .await?;
+    add_column_if_missing(
+        db,
+        "boss_approvals",
+        "payload_json",
+        "TEXT NOT NULL DEFAULT '{}'",
+    )
+    .await?;
     add_column_if_missing(db, "boss_approvals", "decision_reason", "TEXT").await?;
-    add_column_if_missing(db, "sessions", "actor_kind", "TEXT NOT NULL DEFAULT 'super_admin'").await?;
+    add_column_if_missing(
+        db,
+        "sessions",
+        "actor_kind",
+        "TEXT NOT NULL DEFAULT 'super_admin'",
+    )
+    .await?;
     add_column_if_missing(db, "users", "avatar_mime", "TEXT").await?;
     add_column_if_missing(db, "users", "avatar_data", "BLOB").await?;
-    add_column_if_missing(db, "tenants", "parent_id", "TEXT REFERENCES tenants(id) ON DELETE SET NULL").await?;
-    add_column_if_missing(db, "projects", "tenant_id", "TEXT REFERENCES tenants(id) ON DELETE SET NULL").await?;
+    add_column_if_missing(
+        db,
+        "tenants",
+        "parent_id",
+        "TEXT REFERENCES tenants(id) ON DELETE SET NULL",
+    )
+    .await?;
+    add_column_if_missing(
+        db,
+        "projects",
+        "tenant_id",
+        "TEXT REFERENCES tenants(id) ON DELETE SET NULL",
+    )
+    .await?;
     add_column_if_missing(db, "tasks", "scheduled_for", "TEXT").await?;
     add_column_if_missing(db, "tasks", "started_at", "TEXT").await?;
     add_column_if_missing(db, "tasks", "completed_at", "TEXT").await?;
@@ -123,7 +182,8 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         CREATE INDEX IF NOT EXISTS idx_tenants_parent ON tenants(parent_id);
         CREATE INDEX IF NOT EXISTS idx_projects_tenant ON projects(tenant_id);",
     )
-        .execute(db).await?;
+    .execute(db)
+    .await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS influencers (
             id TEXT PRIMARY KEY,
@@ -157,8 +217,10 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db).await?;
     sqlx::query("UPDATE projects SET tenant_id=(SELECT u.tenant_id FROM users u WHERE u.email=projects.owner_email) WHERE tenant_id IS NULL AND EXISTS (SELECT 1 FROM users u WHERE u.email=projects.owner_email AND u.tenant_id IS NOT NULL)")
         .execute(db).await?;
-    let session_foreign_keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_list('sessions')")
-        .fetch_one(db).await?;
+    let session_foreign_keys: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_list('sessions')")
+            .fetch_one(db)
+            .await?;
     if session_foreign_keys > 0 {
         sqlx::query(r#"CREATE TABLE sessions_phase2 (
             id TEXT PRIMARY KEY, admin_id TEXT NOT NULL, actor_kind TEXT NOT NULL DEFAULT 'super_admin',
@@ -168,9 +230,14 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
             SELECT id,admin_id,actor_kind,expires_at,created_at FROM sessions;
         DROP TABLE sessions;
         ALTER TABLE sessions_phase2 RENAME TO sessions;"#).execute(db).await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_sessions_admin ON sessions(admin_id);").execute(db).await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);").execute(db).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_sessions_admin ON sessions(admin_id);")
+            .execute(db)
+            .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);")
+            .execute(db)
+            .await?;
     }
     crate::devices::migrate(db).await?;
+    crate::franchise::migrate(db).await?;
     Ok(())
 }

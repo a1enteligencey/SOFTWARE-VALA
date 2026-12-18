@@ -800,7 +800,7 @@ fn TenantsPage(csrf: RwSignal<String>) -> impl IntoView {
                     <form class="stack-form" on:submit=create_user>
                         <label><span>"Email"</span><input type="email" prop:value=move || email.get() on:input=move |event| email.set(event_target_value(&event)) required/></label>
                         <label><span>"Password"</span><input type="password" minlength="12" prop:value=move || password.get() on:input=move |event| password.set(event_target_value(&event)) required/></label>
-                        <label><span>"Role"</span><select prop:value=move || role.get() on:change=move |event| role.set(event_target_value(&event))><option value="reseller">"Reseller"</option><option value="franchise">"Franchise"</option><option value="client">"Client"</option><option value="boss">"Boss"</option></select></label>
+                        <label><span>"Role"</span><select prop:value=move || role.get() on:change=move |event| role.set(event_target_value(&event))><option value="reseller">"Reseller"</option><option value="franchise">"Franchise"</option><option value="franchise_manager">"Franchise Manager"</option><option value="client">"Client"</option><option value="boss">"Boss"</option></select></label>
                         <label><span>"Tenant ID (optional)"</span><input prop:value=move || tenant_id.get() on:input=move |event| tenant_id.set(event_target_value(&event))/></label>
                         <button class="primary-button">"Create user"</button>
                     </form>
@@ -1659,6 +1659,202 @@ fn load_tenant_portal(
     });
 }
 
+#[derive(Clone)]
+struct FranchiseKeyRow {
+    id: String,
+    label: String,
+}
+
+#[derive(Clone)]
+struct FranchiseFileRow {
+    id: String,
+    filename: String,
+    size_bytes: i64,
+}
+
+#[derive(Clone)]
+struct FranchiseDeviceRow {
+    id: String,
+    status: String,
+    entitlement: String,
+}
+
+#[component]
+fn FranchiseOperations(csrf: RwSignal<String>) -> impl IntoView {
+    let files = RwSignal::new(Vec::<FranchiseFileRow>::new());
+    let keys = RwSignal::new(Vec::<FranchiseKeyRow>::new());
+    let devices = RwSignal::new(Vec::<FranchiseDeviceRow>::new());
+    let notice = RwSignal::new(String::new());
+    let error = RwSignal::new(String::new());
+    let file_name = RwSignal::new(String::new());
+    let file_text = RwSignal::new(String::new());
+    let share_target = RwSignal::new(String::new());
+    let key_label = RwSignal::new(String::new());
+    let key_value = RwSignal::new(String::new());
+    let pairing_code = RwSignal::new(String::new());
+
+    let refresh = move || {
+        spawn_local(async move {
+            match api::<serde_json::Value>("GET", "/api/franchise/files", None, None).await {
+                Ok((_, value)) => {
+                    let rows = value.get("files").and_then(|v| v.as_array()).map(|items| items.iter().filter_map(|item| Some(FranchiseFileRow {
+                        id: item.get("id")?.as_str()?.to_owned(),
+                        filename: item.get("filename")?.as_str()?.to_owned(),
+                        size_bytes: item.get("size_bytes").and_then(|v| v.as_i64()).unwrap_or(0),
+                    })).collect()).unwrap_or_default();
+                    files.set(rows);
+                }
+                Err(message) => error.set(message),
+            }
+            match api::<serde_json::Value>("GET", "/api/franchise/keys", None, None).await {
+                Ok((_, value)) => {
+                    let rows = value.get("keys").and_then(|v| v.as_array()).map(|items| items.iter().filter_map(|item| Some(FranchiseKeyRow {
+                        id: item.get("id")?.as_str()?.to_owned(),
+                        label: item.get("label")?.as_str()?.to_owned(),
+                    })).collect()).unwrap_or_default();
+                    keys.set(rows);
+                }
+                Err(message) => error.set(message),
+            }
+            match api::<serde_json::Value>("GET", "/api/franchise/devices", None, None).await {
+                Ok((_, value)) => {
+                    let rows = value.get("devices").and_then(|v| v.as_array()).map(|items| items.iter().filter_map(|item| Some(FranchiseDeviceRow {
+                        id: item.get("id")?.as_str()?.to_owned(),
+                        status: item.get("status")?.as_str()?.to_owned(),
+                        entitlement: item.get("entitlement")?.as_str()?.to_owned(),
+                    })).collect()).unwrap_or_default();
+                    devices.set(rows);
+                }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    refresh();
+
+    let upload = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        let filename = file_name.get();
+        let content = file_text.get();
+        let body = serde_json::json!({
+            "filename": filename,
+            "mime_type": "text/plain",
+            "content_base64": BASE64.encode(content.as_bytes())
+        }).to_string();
+        let token = csrf.get();
+        spawn_local(async move {
+            match api::<serde_json::Value>("POST", "/api/franchise/files", Some(&body), Some(&token)).await {
+                Ok(_) => { notice.set("File uploaded.".to_owned()); file_name.set(String::new()); file_text.set(String::new()); refresh(); }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    let add_key = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        let body = serde_json::json!({"label": key_label.get(), "value": key_value.get()}).to_string();
+        let token = csrf.get();
+        spawn_local(async move {
+            match api::<serde_json::Value>("POST", "/api/franchise/keys", Some(&body), Some(&token)).await {
+                Ok(_) => { notice.set("Key stored in encrypted vault.".to_owned()); key_label.set(String::new()); key_value.set(String::new()); refresh(); }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    let create_pairing = move |_| {
+        let token = csrf.get();
+        spawn_local(async move {
+            match api::<serde_json::Value>("POST", "/api/devices/pairing-codes", Some("{}"), Some(&token)).await {
+                Ok((_, value)) => {
+                    if let Some(code) = value.get("user_code").and_then(|v| v.as_str()) {
+                        pairing_code.set(code.to_owned());
+                        notice.set("Pairing code created (valid for 10 minutes).".to_owned());
+                    } else { error.set("Pairing code response missing user code.".to_owned()); }
+                }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+    let approve_pairing = move |_| {
+        let body = serde_json::json!({"user_code": pairing_code.get()}).to_string();
+        let token = csrf.get();
+        spawn_local(async move {
+            match api::<serde_json::Value>("POST", "/api/franchise/device-pairings/approve", Some(&body), Some(&token)).await {
+                Ok(_) => { notice.set("Pairing code approved.".to_owned()); pairing_code.set(String::new()); refresh(); }
+                Err(message) => error.set(message),
+            }
+        });
+    };
+
+    view! {
+        <div class="franchise-feature-grid">
+            <p class="dashboard-error" role="alert">{move || error.get()}</p>
+            <p class="dev-notice" role="status">{move || notice.get()}</p>
+            <article class="panel-card">
+                <h3>"Files"</h3>
+                <form class="stack-form" on:submit=upload>
+                    <label><span>"Filename"</span><input prop:value=move || file_name.get() on:input=move |event| file_name.set(event_target_value(&event)) required maxlength="255"/></label>
+                    <label><span>"Text content"</span><textarea prop:value=move || file_text.get() on:input=move |event| file_text.set(event_target_value(&event)) required></textarea></label>
+                    <button class="primary-button">"Upload file"</button>
+                </form>
+                <label><span>"Share target user ID"</span><input prop:value=move || share_target.get() on:input=move |event| share_target.set(event_target_value(&event)) placeholder="Optional"/></label>
+                {move || files.get().into_iter().map(|file| {
+                    let download_id=file.id.clone();
+                    let share_id=file.id.clone();
+                    let share_tenant=share_target;
+                    let csrf_download=csrf;
+                    view! {
+                        <div class="record-row franchise-file-row">
+                            <strong>{file.filename}</strong><span>{format!("{} bytes", file.size_bytes)}</span>
+                            <button type="button" class="secondary-button" on:click=move |_| {
+                                let id=download_id.clone(); let token=csrf_download.get();
+                                spawn_local(async move { match api::<serde_json::Value>("GET",&format!("/api/franchise/files/{id}/download"),None,Some(&token)).await {
+                                    Ok((_, value)) => { let name=value.get("filename").and_then(|v|v.as_str()).unwrap_or("file"); let size=value.get("size_bytes").and_then(|v|v.as_i64()).unwrap_or(0); notice.set(format!("Downloaded {} ({} bytes).",name,size)); }
+                                    Err(message)=>error.set(message),
+                                }});
+                            }>"Download"</button>
+                            <button type="button" class="secondary-button" on:click=move |_| {
+                                let id=share_id.clone(); let target=share_tenant.get(); let token=csrf_download.get();
+                                let body=serde_json::json!({"target_tenant_id":"d2e1d8cb-4dca-4e64-8cad-79927628f315","target_user_id":if target.is_empty(){None}else{Some(target)},"permission":"view"}).to_string();
+                                spawn_local(async move { match api::<serde_json::Value>("POST",&format!("/api/franchise/files/{id}/share"),Some(&body),Some(&token)).await { Ok(_)=>notice.set("File shared.".to_owned()), Err(message)=>error.set(message) }});
+                            }>"Share view"</button>
+                        </div>
+                    }
+                }).collect_view()}
+            </article>
+            <article class="panel-card">
+                <h3>"Keys"</h3>
+                <form class="stack-form" on:submit=add_key>
+                    <label><span>"Key name"</span><input prop:value=move || key_label.get() on:input=move |event| key_label.set(event_target_value(&event)) required maxlength="200"/></label>
+                    <label><span>"Key value"</span><input type="password" prop:value=move || key_value.get() on:input=move |event| key_value.set(event_target_value(&event)) required maxlength="4096"/></label>
+                    <button class="primary-button">"Store key"</button>
+                </form>
+                {move || keys.get().into_iter().map(|key| {
+                    let reveal_id=key.id.clone(); let delete_id=key.id.clone(); let csrf_key=csrf;
+                    view! { <div class="record-row"><strong>{key.label}</strong><span>"••••••"</span>
+                        <button type="button" class="secondary-button" on:click=move |_| { let id=reveal_id.clone(); let token=csrf_key.get(); spawn_local(async move { match api::<serde_json::Value>("GET",&format!("/api/franchise/keys/{id}/reveal"),None,Some(&token)).await { Ok(_)=>notice.set("Key reveal audited.".to_owned()), Err(message)=>error.set(message) }}); }>"Reveal"</button>
+                        <button type="button" class="secondary-button" on:click=move |_| { let id=delete_id.clone(); let token=csrf_key.get(); spawn_local(async move { match api::<serde_json::Value>("DELETE",&format!("/api/franchise/keys/{id}"),None,Some(&token)).await { Ok(_)=>{notice.set("Key deleted.".to_owned());refresh();}, Err(message)=>error.set(message) }}); }>"Delete"</button>
+                    </div> }
+                }).collect_view()}
+            </article>
+            <article class="panel-card">
+                <h3>"Devices & Pairing"</h3>
+                <div class="button-row">
+                    <button type="button" class="secondary-button" on:click=create_pairing>"Create pairing code"</button>
+                    <button type="button" class="primary-button" on:click=approve_pairing>"Approve code"</button>
+                </div>
+                {move || if pairing_code.get().is_empty() { ().into_any() } else { view! { <div class="pairing-code" role="status"><strong>"Pairing code: "</strong><code>{pairing_code.get()}</code></div> }.into_any() }}
+                {move || devices.get().into_iter().map(|device| {
+                    let id=device.id.clone(); let pause_id=id.clone(); let resume_id=id.clone(); let revoke_id=id.clone(); let csrf_device=csrf;
+                    view! { <div class="record-row"><strong>{device.id}</strong><span>{device.status.clone()}</span><small>{device.entitlement}</small>
+                        {if device.status=="active" { view! { <button type="button" class="secondary-button" on:click=move |_| { let id=pause_id.clone(); let token=csrf_device.get(); spawn_local(async move { let _=api::<serde_json::Value>("POST",&format!("/api/franchise/devices/{id}/pause"),Some("{}"),Some(&token)).await;refresh();}); }>"Pause"</button> }.into_any() } else { ().into_any() }}
+                        {if device.status=="paused" { view! { <button type="button" class="secondary-button" on:click=move |_| { let id=resume_id.clone(); let token=csrf_device.get(); spawn_local(async move { let _=api::<serde_json::Value>("POST",&format!("/api/franchise/devices/{id}/resume"),Some("{}"),Some(&token)).await;refresh();}); }>"Resume"</button> }.into_any() } else { ().into_any() }}
+                        {if device.status!="revoked" { view! { <button type="button" class="danger-button" on:click=move |_| { let id=revoke_id.clone(); let token=csrf_device.get(); spawn_local(async move { let _=api::<serde_json::Value>("POST",&format!("/api/franchise/devices/{id}/revoke"),Some("{}"),Some(&token)).await;refresh();}); }>"Revoke"</button> }.into_any() } else { ().into_any() }}
+                    </div> }
+                }).collect_view()}
+            </article>
+        </div>
+    }
+}
+
 #[component]
 fn TenantPortal(csrf: RwSignal<String>, actor: AuthUser) -> impl IntoView {
     let dashboard = RwSignal::new(None::<TenantDashboardResponse>);
@@ -1739,7 +1935,7 @@ fn TenantPortal(csrf: RwSignal<String>, actor: AuthUser) -> impl IntoView {
                         <p>{format!("Signed in as {} · {}", actor.email, actor.role)}</p>
                     </div>
                 </div>
-                {if matches!(actor.role.as_str(), "reseller" | "franchise") { view! { <a class="secondary-button tenant-influencer-link" href="/influencers">"Influencer Management"</a> }.into_any() } else { ().into_any() }}
+                {if matches!(actor.role.as_str(), "reseller" | "franchise" | "franchise_manager") { view! { <a class="secondary-button tenant-influencer-link" href="/influencers">"Influencer Management"</a> }.into_any() } else { ().into_any() }}
                 <p class="dashboard-error" role="alert">{move || error.get()}</p>
                 <p class="dev-notice" role="status">{move || notice.get()}</p>
                 <Show when=move || dashboard.get().is_some() fallback=|| ()>
@@ -1814,6 +2010,7 @@ fn TenantPortal(csrf: RwSignal<String>, actor: AuthUser) -> impl IntoView {
                             }
                         }).collect_view())}
                     </article>
+                    {if matches!(actor.role.as_str(), "franchise" | "franchise_manager") { view! { <FranchiseOperations csrf/> }.into_any() } else { ().into_any() }}
                 </Show>
             </div>
         </main>
@@ -2370,10 +2567,10 @@ fn Shell(csrf:RwSignal<String>, actor:AuthUser)->impl IntoView{
     let active_panel_tool=RwSignal::new(String::new());
     let language=RwSignal::new(web_sys::window().and_then(|w|w.local_storage().ok().flatten()).and_then(|s|s.get_item("ayra_language").ok().flatten()).unwrap_or_else(||"auto".to_owned()));
     let panel_status=RwSignal::new("Idle".to_owned());
-    if matches!(role.as_str(), "reseller" | "franchise" | "client") && path != "/influencers" {
+    if matches!(role.as_str(), "reseller" | "franchise" | "franchise_manager" | "client") && path != "/influencers" {
         return view! { <TenantPortal csrf actor/> }.into_any();
     }
-    let allowed=role=="super_admin" || (role=="boss" && path=="/boss") || (matches!(role.as_str(), "reseller" | "franchise") && path=="/influencers");
+    let allowed=role=="super_admin" || (role=="boss" && path=="/boss") || (matches!(role.as_str(), "reseller" | "franchise" | "franchise_manager") && path=="/influencers");
     if !allowed { return view!{<main class="auth-page"><section class="auth-card"><span class="eyebrow">"403 FORBIDDEN"</span><h1>"Access denied"</h1><p>"Your role does not have access to this route."</p></section></main>}.into_any(); }
     if path=="/development" { return view!{<DevelopmentPage csrf/>}.into_any(); }
     if path=="/ayra-agent" { return view!{<AyraAgentPage csrf/>}.into_any(); }

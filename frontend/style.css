@@ -447,6 +447,62 @@ input:focus,textarea:focus,select:focus { border-color:var(--cyan); box-shadow:0
   *,*::before,*::after { scroll-behavior:auto !important; transition-duration:.01ms !important; animation-duration:.01ms !important; animation-iteration-count:1 !important; }
 }
 
+.franchise-feature-grid {
+  display:grid;
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:16px;
+  margin-top:16px;
+}
+.franchise-feature-grid > .dashboard-error,
+.franchise-feature-grid > .dev-notice { grid-column:1/-1; }
+.franchise-feature-grid textarea {
+  min-height:96px;
+  resize:vertical;
+  padding:12px 14px;
+  border:1px solid var(--border);
+  border-radius:10px;
+  background:var(--card);
+  color:var(--text);
+}
+.franchise-feature-grid textarea:focus {
+  border-color:var(--cyan);
+  outline:2px solid transparent;
+  box-shadow:0 0 12px rgba(52,152,219,.25);
+}
+.franchise-feature-grid .record-row {
+  align-items:center;
+  gap:8px;
+  flex-wrap:wrap;
+}
+.franchise-feature-grid .button-row { display:flex; gap:8px; }
+.franchise-feature-grid .danger-button {
+  min-height:36px;
+  padding:0 12px;
+  border:1px solid rgba(231,76,60,.55);
+  border-radius:10px;
+  background:rgba(231,76,60,.12);
+  color:#ffd9d4;
+  font-size:12px;
+  font-weight:700;
+}
+.franchise-feature-grid .danger-button:hover { background:rgba(231,76,60,.24); }
+.pairing-code {
+  margin:12px 0;
+  padding:10px 12px;
+  border:1px solid var(--border);
+  border-radius:10px;
+  background:var(--card);
+  overflow-wrap:anywhere;
+}
+@media (max-width:1180px) {
+  .franchise-feature-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (max-width:760px) {
+  .franchise-feature-grid { grid-template-columns:1fr; }
+  .franchise-feature-grid .record-row { display:grid; grid-template-columns:1fr; }
+  .franchise-feature-grid .button-row { flex-direction:column; }
+}
+
 .status-dot.working { background:#EF6A45; box-shadow:0 0 10px rgba(239,106,69,.45); }
 .status-dot.active { background:#3498DB; box-shadow:0 0 10px rgba(52,152,219,.48); }
 .status-dot.error { background:#E74C3C; box-shadow:0 0 10px rgba(231,76,60,.45); }

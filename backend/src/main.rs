@@ -1,16 +1,17 @@
+mod agent;
 mod app;
 mod audit;
 mod auth;
-mod db;
-mod devices;
-mod development;
 mod ayra;
-mod agent;
+mod db;
+mod development;
+mod devices;
+mod franchise;
+mod influencers;
+mod operations;
 mod panel;
 mod portals;
-mod operations;
 mod security;
-mod influencers;
 mod state;
 mod task_runner;
 
@@ -22,7 +23,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => return Err(format!("failed to load .env: {error}").into()),
     }
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "ayraai_backend=info,tower_http=info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "ayraai_backend=info,tower_http=info".into()),
+        )
         .init();
     let state = state::AppState::from_env().await?;
     tokio::spawn(devices::maintenance_loop(state.db.clone()));
@@ -48,10 +52,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
-        let mut terminate = tokio::signal::unix::signal(
-            tokio::signal::unix::SignalKind::terminate(),
-        )
-        .expect("SIGTERM handler registration failed");
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("SIGTERM handler registration failed");
         tokio::select! {
             result = tokio::signal::ctrl_c() => {
                 if let Err(error) = result {
